@@ -1,0 +1,602 @@
+import { NodeContent } from "@kit.ArkUI";
+import common from "@ohos.app.ability.common";
+import { FrameNode } from "@ohos.arkui.node";
+import { UIContext } from "@ohos.arkui.UIContext";
+import resourceManager from "@ohos.resourceManager";
+import window from "@ohos.window";
+
+/** One display's position in physical pixels (`onDisplayLayoutChange` payload). */
+export interface DisplayPosition {
+  id: number;
+  x: number;
+  y: number;
+  supportedRefreshRates?: Array<number>;
+}
+
+export interface ApplicationLifecycle {
+  isDesktop?: boolean;
+  bridgePlugins: BridgePluginDeclaration[];
+  environmentCallback: EnvironmentCallback;
+  windowStageEventCallback: WindowStageEventCallback;
+  keyboardEventCallback: KeyboardCallback;
+}
+
+export interface EnvironmentCallback {
+  onConfigurationUpdated: (arg: object) => void;
+  onMemoryLevel: (arg: number) => void;
+  onDisplayLayoutChange?: (layout: Array<DisplayPosition>) => void;
+}
+
+export interface KeyboardCallback {
+  onKeyboardHeightChange: (height: number) => void;
+  /**
+   * Pre-IME key forward consumed by Rust (Eulogizethesun/tauri#109). Optional so
+   * this HAR keeps working against a native `.so` built before the field existed.
+   */
+  onKeyEvent?: (event: KeyEventPayload) => void;
+}
+
+/**
+ * Payload of `KeyboardCallback.onKeyEvent`. `action`: 0 = Down, 1 = Up
+ * (KeyType has no other values that map to the NDK action domain).
+ */
+export interface KeyEventPayload {
+  keyCode: number;
+  action: number;
+  deviceId: number;
+}
+
+/**
+ * One typed scalar entry extracted from `want.parameters` (no JSON transport).
+ */
+export interface WantParameterEntry {
+  key: string;
+  stringValue?: string;
+  numberValue?: number;
+  booleanValue?: boolean;
+}
+
+// NewWantData payload for onNewWant. `isContinuation` is the symbolic result of
+// comparing launchParam.launchReason === AbilityConstant.LaunchReason.CONTINUATION,
+// `continuationData` carries the raw continuation string parameter, and `parameters`
+// carries ordinary scalar `want.parameters` entries (no JSON).
+export interface NewWantData {
+  uri: string;
+  continuationData?: string;
+  isContinuation?: boolean;
+  parameters?: WantParameterEntry[];
+}
+
+export interface CreateWithWantData {
+  uri: string;
+  isContinuation?: boolean;
+  continuationData?: string;
+  parameters?: WantParameterEntry[];
+}
+
+export interface WindowStageEventCallback {
+  onWindowStageCreate: (nativeWindowId?: number) => boolean | void;
+  onWindowStageDestroy: (windowId?: number) => void;
+  onAbilityCreate: (arg: string) => void;
+  onAbilityCreateWithWant: (data: CreateWithWantData) => void;
+  onAbilityDestroy: () => void;
+  onAbilitySaveState: () => string;
+  onWindowStageEvent: (arg: number) => void;
+  onWindowSizeChange: (arg: object) => void;
+  onWindowRectChange: (arg: object) => void;
+  onWindowFocusChange: (arg: object) => void;
+  onAvoidAreaChange: (arg: object) => void;
+  onFloatWindowRegistered?: (
+    windowId: number,
+    registered: boolean,
+    nativeWindowId?: number,
+  ) => boolean | void;
+  onIsWindowIntakePending?: (windowId: number) => boolean;
+  onWindowIntakeComplete?: (windowId: number) => void;
+  onSubWindowClosed?: (windowId: number) => void;
+  onWindowCloseRequested?: (windowId: number) => void;
+  onWindowStatusChange?: (windowId: number, status: number) => void;
+  onCursorMove?: (x: number, y: number) => void;
+  onReadContinueSnapshot?: () => string;
+  onNewWant: (data: NewWantData) => void;
+  onPrepareToTerminate?: () => boolean;
+}
+
+export interface NormalizedConfiguration {
+  language: string;
+  colorMode: number;
+  direction: number;
+  screenDensity: number;
+  displayId: number;
+  hasPointerDevice: boolean;
+  fontSizeScale: number;
+  fontWeightScale: number;
+  mcc: string;
+  mnc: string;
+}
+
+export interface AbilityInitContext {
+  /** HAP-module-scoped sandbox files directory (`UIAbilityContext.filesDir`). */
+  basePath?: string;
+  /** HAP-module-scoped sandbox cache directory (`UIAbilityContext.cacheDir`). */
+  cachePath?: string;
+  /** HAP-module-scoped sandbox temporary directory (`UIAbilityContext.tempDir`). */
+  tempPath?: string;
+  /** HAP-module-scoped sandbox preferences directory (`UIAbilityContext.preferencesDir`). */
+  prefPath?: string;
+  preferredLocales?: string;
+  moduleName?: string;
+  /** HAP module name from `currentHapModuleInfo.name`, distinct from `.so` `moduleName`. */
+  hapModuleName?: string;
+  resourceManager?: resourceManager.ResourceManager;
+  configuration?: NormalizedConfiguration;
+}
+
+/**
+ * A named value exchanged through the N-API bridge. `typeName` is a stable Rust ↔ ArkTS contract
+ * (for example `std.string`, `std.bytes`, or `account.LoginToken`); `value` remains the actual
+ * N-API value, not a serialization or Base64 envelope.
+ */
+export interface BridgeTypedValue {
+  typeName: string;
+  value: ESObject;
+}
+
+export interface BridgeBindings {
+  bridgeInvoke: (
+    pluginId: string,
+    action: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+    timeoutMs: number,
+  ) => Promise<ESObject>;
+  bridgeInvokeSync: (
+    pluginId: string,
+    action: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+  ) => ESObject;
+  bridgeDispatch: () => void;
+  createSubWindow?: (config: SubWindowOptions) => Promise<number>;
+  /**
+   * Process-unique base offset for managed window IDs allocated by this native module session.
+   * Each attached module receives a disjoint stride (`moduleIndex * 1_000_000`) so multiple
+   * cdylib modules never collide in ArkTS's process-wide WindowManager.
+   */
+  windowIdBase?: number;
+}
+
+export interface Module {
+  /**
+   * Opens this native module's Ability-session bridge before any component is rendered. The
+   * owner is unique per Ability session and guards a later session from stale cleanup.
+   */
+  init: (
+    bindings: BridgeBindings,
+    bridgeOwner: string,
+    context?: AbilityInitContext,
+  ) => ApplicationLifecycle;
+  /** Releases only the matching Ability-session bridge; stale owners are ignored. */
+  disposeBridge: (bridgeOwner: string) => void;
+  /**
+   * Mounts this native module's one Rust render tree into `slot`. `renderOwner` is unique per
+   * appearance and protects a later render from stale cleanup; another concurrently active
+   * DefaultXComponent must use a different native module.
+   */
+  render: (slot: NodeContent, renderOwner: string, nativeWindowId?: number) => void;
+  /** Mounts a second native render surface in the specified Float sub-window. */
+  renderWindow?: (
+    slot: NodeContent,
+    renderOwner: string,
+    windowId: number,
+    nativeWindowId?: number,
+  ) => void;
+  /** Releases only the render tree owned by `renderOwner`. */
+  disposeRender: (renderOwner: string) => void;
+  /** Releases the remaining render tree when the WindowStage is torn down. */
+  disposeAllRenders: () => void;
+  /**
+   * Optional: updates the native XComponent node's ArkUI hit-test response regions directly
+   * when underlay hit-test exclusions are active. Passing surfaceWidth <= 0 or surfaceHeight <= 0
+   * resets the node to its default full-surface hit region.
+   */
+  setSurfaceResponseRegions?: (
+    windowId: number,
+    surfaceWidth: number,
+    surfaceHeight: number,
+    regions: BridgeSurfaceRegion[],
+  ) => void;
+  /** Synchronous page-back decision exported by the native module, when it has one. */
+  onBackPressIntercept?: () => boolean;
+  /**
+   * Synchronous ArkTS platform callback -> Rust plugin decision. The value is a named N-API
+   * object and must be returned before the platform callback resumes.
+   */
+  onBridgeSyncEvent?: (
+    pluginId: string,
+    event: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+  ) => ESObject;
+  onBridgeLifecycle?: (kind: string) => void;
+}
+
+export interface SubWindowOptions {
+  name: string;
+  nativeModuleName?: string;
+  bridgeSessionId?: string;
+  windowId: number;
+  /** Supply both dimensions in positive physical pixels or leave both unset for system sizing. */
+  width?: number;
+  height?: number;
+  /** Supply both coordinates in physical pixels or leave both unset for system placement. */
+  x?: number;
+  y?: number;
+  /** A display-only move keeps the window's current origin on the target display. */
+  displayId?: number;
+  decorations?: boolean;
+  independent?: boolean;
+  show?: boolean;
+  focus?: boolean;
+  modal?: boolean;
+  transparent?: boolean;
+  backgroundColor?: number;
+  parentWindowId?: number;
+}
+
+export type BridgePluginExecution = "async" | "sync-main-thread";
+export type BridgeContextRequirement = "ability" | "window-stage" | "ui-context";
+
+/** Rust-side scheduling contract exported after one native module configures its registry. */
+export interface BridgePluginDeclaration {
+  id: string;
+  execution: BridgePluginExecution;
+  requires: BridgeContextRequirement[];
+}
+export type BridgeLifecycleKind =
+  | "ability-create"
+  | "ability-destroy"
+  | "window-stage-create"
+  | "window-stage-destroy"
+  | "window-stage-event"
+  | "ui-context-ready"
+  | "ui-context-destroy"
+  | "configuration-updated"
+  | "memory-level";
+
+export class BridgeEmptyLifecyclePayload {}
+
+export class BridgeAbilityCreateLifecyclePayload {
+  readonly restoredState: string;
+
+  constructor(restoredState: string) {
+    this.restoredState = restoredState;
+  }
+}
+
+export class BridgeWindowStageEventLifecyclePayload {
+  readonly event: number;
+
+  constructor(event: number) {
+    this.event = event;
+  }
+}
+
+export class BridgeMemoryLevelLifecyclePayload {
+  readonly level: number;
+
+  constructor(level: number) {
+    this.level = level;
+  }
+}
+
+export type BridgeLifecyclePayload =
+  | BridgeEmptyLifecyclePayload
+  | BridgeAbilityCreateLifecyclePayload
+  | BridgeWindowStageEventLifecyclePayload
+  | BridgeMemoryLevelLifecyclePayload;
+
+export interface BridgeLifecycleEvent {
+  readonly kind: BridgeLifecycleKind;
+  readonly payload: BridgeLifecyclePayload;
+}
+
+/**
+ * Context is intentionally ArkTS-only and scoped to one Ability-session plugin instance. Native
+ * module routing is a BridgeHost implementation detail: plugins operate only on their attached
+ * platform context and never branch on a module name.
+ *
+ * A native module is bound to exactly one `DefaultXComponent` at a time, and every plugin for
+ * that module shares the component's root FrameNode. An Ability may host several components by
+ * using a distinct native module for each one. There are no named slots or registries: the root
+ * exists before
+ * `ui-context-ready`, so plugins can mount nodes during `onInstall`. `appendChild`/`removeChild`
+ * use a caller-chosen key as the plugin's own cleanup credential; handle-based composition
+ * (`getFrameNode`) is the Rust-facing surface of the built-in `ohos.node` plugin.
+ */
+export interface BridgeSurfaceRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BridgePluginContext {
+  pluginId: string;
+  sessionId: string;
+  abilityContext: common.UIAbilityContext;
+  isActive: () => boolean;
+  /** Returns the Ability-level WindowStage. This is not necessarily the component's window. */
+  getWindowStage: () => window.WindowStage;
+  /** Resolves the actual Window that owns the attached DefaultXComponent. */
+  getWindow: () => window.Window;
+  getUIContext: () => UIContext;
+  /**
+   * Returns this module's component root FrameNode, attached before
+   * `ui-context-ready`. Plugins mount their own nodes here.
+   */
+  getRootFrameNode: () => FrameNode;
+  /**
+   * Returns this module's underlay root FrameNode, rendered behind the native XComponent
+   * ContentSlot (and above backdropBlur). Used by plugins that compose embedded surfaces
+   * behind native UI with transparent hole-punching.
+   */
+  getUnderlayFrameNode: () => FrameNode;
+  /**
+   * Appends a FrameNode to this module's component root. `key` must be unique per plugin
+   * (normally prefixed by the plugin id) and is the cleanup credential for `removeChild`. An
+   * optional `cleanup` runs when
+   * the node is removed or the bridge session disposes.
+   */
+  appendChild: (key: string, node: FrameNode, cleanup?: () => void) => void;
+  /** Removes the node previously appended under `key` and runs its cleanup. */
+  removeChild: (key: string) => void;
+  /**
+   * Appends a FrameNode to this module's underlay root (rendered behind the native XComponent
+   * surface). `key` is the cleanup credential for `removeUnderlayChild`.
+   */
+  appendUnderlayChild: (key: string, node: FrameNode, cleanup?: () => void) => void;
+  /** Removes the underlay node previously appended under `key` and runs its cleanup. */
+  removeUnderlayChild: (key: string) => void;
+  /**
+   * Declares window-coordinate rectangles punched out of the native XComponent surface's
+   * hit-test response region so touch and pointer events fall through to underlay nodes.
+   */
+  setSurfaceHitExclusions: (key: string, regions: BridgeSurfaceRegion[]) => void;
+  /** Clears hit-test exclusion rectangles previously registered under `key`. */
+  clearSurfaceHitExclusions: (key: string) => void;
+  /**
+   * Resolves an opaque node handle issued by the built-in `ohos.node` plugin (for example a
+   * container created from Rust) into its ArkTS FrameNode.
+   */
+  getFrameNode: (handle: number) => FrameNode;
+  /**
+   * Makes an immediate, named N-API request to the matching Rust plugin. It is valid only while
+   * the current ArkTS/N-API callback is active; do not retain the input or result.
+   */
+  invokeNativeSync: (
+    event: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+  ) => ESObject;
+  /**
+   * Sends the same named event to every active Rust facade for this process-level capability.
+   * This is reserved for genuinely process-global platform transitions (for example ArkWeb
+   * engine initialization); ordinary callbacks must use `invokeNativeSync`.
+   */
+  invokeNativeSyncProcessWide: (
+    event: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+  ) => ESObject[];
+  /**
+   * Registers a cross-cutting dispatch hook on this host. The hook runs before EVERY plugin
+   * invocation on the host — including the registering plugin's own calls. Throwing from a
+   * hook member fails the intercepted call; an async hook may return a Promise to delay
+   * async dispatch. Hooks live for the Ability session: they are dropped when the host
+   * disposes, so plugins typically register in `onInstall` and never unregister.
+   */
+  registerDispatchHook: (hook: BridgeDispatchHook) => void;
+  /**
+   * Forwards an ArkUI `KeyEvent` (Down/Up only) to this host's Rust keyboard channel.
+   * Best-effort: drops events when the session is inactive or `event.type` is neither Down nor Up.
+   */
+  forwardKeyEvent: (event: KeyEvent) => void;
+  /** Returns the cold-start `want.uri` captured on this Ability session's `onCreate` (or `""`). */
+  getInitialWantUri: () => string;
+  /** Returns the latest `want.uri` captured on `onCreate` / `onNewWant` for this session (or `""`). */
+  getLatestWantUri: () => string;
+  /**
+   * Returns whether a managed sub-window ID (`windowId > 0`) belongs to this native module's
+   * allocated window ID stride.
+   */
+  ownsManagedWindowId?: (windowId: number) => boolean;
+}
+
+/**
+ * Cross-cutting observer for bridge dispatch, registered via
+ * `BridgePluginContext.registerDispatchHook`. The two members mirror the two
+ * dispatch paths; a hook is consulted before every plugin invocation on the
+ * host that registered it.
+ */
+export interface BridgeDispatchHook {
+  /**
+   * Async dispatch: runs after the call is admitted and before `invokeAsync`.
+   * Throw (synchronously or from the returned Promise) to fail the call;
+   * return a Promise that resolves later to delay it.
+   */
+  onDispatchAsync: (pluginId: string, action: string) => void | Promise<void>;
+  /**
+   * Sync-main-thread dispatch: runs before `invokeSync`. Throw to fail the
+   * call. Must not return a Promise — the sync path cannot await one.
+   */
+  onDispatchSync: (pluginId: string, action: string) => void;
+}
+
+// Extends BridgePluginHookContext (not BridgePluginContext directly) so the
+// cancellation members are declared exactly once (issue #87 minor-5). The
+// member set is unchanged for every consumer.
+export interface BridgeCallContext extends BridgePluginHookContext {
+  action: string;
+  timeoutMs: number;
+}
+
+/**
+ * A bounded execution scope for one plugin hook. BridgeHost cancels the scope when the session
+ * closes or the hook exceeds its watchdog, allowing teardown to continue with the next plugin.
+ * During destruction/dispose hooks, invokeNativeSync can synchronously retire native resources
+ * while the host is closing. This permission ends with the hook, including cancellation/timeout;
+ * pass this context to cleanup instead of retaining an ordinary creation context.
+ */
+export interface BridgePluginHookContext extends BridgePluginContext {
+  isCancelled: () => boolean;
+  onCancel: (listener: () => void) => () => void;
+}
+
+export interface BridgeComponentTouchEvent {
+  windowId: number;
+  window: window.Window;
+  touch: TouchEvent;
+}
+
+interface BridgePluginBase {
+  /** Runs inside the originating ArkUI callback; never queue or await this hook. */
+  onComponentTouch?: (event: BridgeComponentTouchEvent, context: BridgePluginContext) => void;
+  /** Synchronously retire native borrows before Rust receives Ability destruction. No Promise. */
+  onClosing?: (context: BridgePluginHookContext) => void;
+  id: string;
+  requires?: BridgeContextRequirement[];
+}
+
+export interface AsyncBridgePlugin extends BridgePluginBase {
+  execution: "async";
+  /**
+   * Optional: session-scoped context injection, called by BridgeHost right after creation
+   * (before onInstall). PluginBase implements it; interface-only plugins may omit it.
+   */
+  attachContext?: (context: BridgePluginContext) => void;
+  onInstall?: (context: BridgePluginHookContext) => void | Promise<void>;
+  onLifecycle?: (
+    event: BridgeLifecycleEvent,
+    context: BridgePluginHookContext,
+  ) => void | Promise<void>;
+  invokeAsync: (
+    action: string,
+    request: BridgeTypedValue,
+    context: BridgeCallContext,
+  ) => Promise<BridgeTypedValue>;
+  onDispose?: (context: BridgePluginHookContext) => void | Promise<void>;
+}
+
+export interface MainThreadSyncBridgePlugin extends BridgePluginBase {
+  execution: "sync-main-thread";
+  /** See [`AsyncBridgePlugin.attachContext`]. */
+  attachContext?: (context: BridgePluginContext) => void;
+  onInstall?: (context: BridgePluginHookContext) => void;
+  onLifecycle?: (event: BridgeLifecycleEvent, context: BridgePluginHookContext) => void;
+  invokeSync: (
+    action: string,
+    request: BridgeTypedValue,
+    context: BridgeCallContext,
+  ) => BridgeTypedValue;
+  onDispose?: (context: BridgePluginHookContext) => void;
+}
+
+export type BridgePlugin = AsyncBridgePlugin | MainThreadSyncBridgePlugin;
+
+/**
+ * Shared base for plugin implementations. Concrete plugins declare only their identity
+ * (`id` / `requires`) and the invoke method; the execution mode and optional
+ * lifecycle hooks come from the mode-specific bases below. The session-scoped context is
+ * injected by `BridgeHost` through [`PluginBase.attachContext`] after creation, so plugin
+ * constructors never need it.
+ */
+export abstract class PluginBase {
+  /** Retires native borrows while the session's Rust callback is still attached. */
+  onClosing(_context: BridgePluginHookContext): void {}
+  abstract readonly id: string;
+  abstract readonly requires: BridgeContextRequirement[];
+  private context?: BridgePluginContext;
+
+  onInstall(_context: BridgePluginHookContext): void | Promise<void> {}
+  onLifecycle(
+    _event: BridgeLifecycleEvent,
+    _context: BridgePluginHookContext,
+  ): void | Promise<void> {}
+  onDispose(_context: BridgePluginHookContext): void | Promise<void> {}
+
+  /**
+   * Called once by `BridgeHost` right after creation, before `onInstall`. Subclasses that
+   * need the context outside the lifecycle hooks can read it via [`PluginBase.getContext`].
+   */
+  attachContext(context: BridgePluginContext): void {
+    if (this.context !== undefined) {
+      throw new Error(
+        `Bridge plugin '${this.id}' instance cannot be reused across Ability-session hosts`,
+      );
+    }
+    this.context = context;
+  }
+
+  protected getContext(): BridgePluginContext {
+    const context = this.context;
+    if (context === undefined) {
+      throw new Error(`Bridge plugin '${this.id}' was used before its context was attached`);
+    }
+    return context;
+  }
+}
+
+/** Base class for asynchronous plugins. `execution` is fixed by the base; subclasses never
+ * repeat the literal annotation (ArkTS rejects `as const`, so the base owns the annotation). */
+export abstract class AsyncPluginBase extends PluginBase implements AsyncBridgePlugin {
+  readonly execution: "async" = "async";
+
+  abstract invokeAsync(
+    action: string,
+    request: BridgeTypedValue,
+    context: BridgeCallContext,
+  ): Promise<BridgeTypedValue>;
+}
+
+/** Base class for main-thread synchronous plugins. See [`AsyncPluginBase`]. */
+export abstract class SyncPluginBase extends PluginBase implements MainThreadSyncBridgePlugin {
+  readonly execution: "sync-main-thread" = "sync-main-thread";
+
+  abstract invokeSync(
+    action: string,
+    request: BridgeTypedValue,
+    context: BridgeCallContext,
+  ): BridgeTypedValue;
+}
+
+/**
+ * Registration entry for one plugin. Identity (`id` / `execution` / `requires`) lives only on
+ * the plugin instance; the factory is a plain per-host instance creator. BridgeHost matches it
+ * automatically against the declarations exported by each Rust registry.
+ */
+export interface BridgePluginFactory {
+  /** Creates a fresh plugin instance for an automatically matched Ability-session host. */
+  create: () => BridgePlugin;
+}
+
+/**
+ * Lazy plugin registration entry. Identity fields are read from the created instance and matched
+ * to Rust declarations, so application code never repeats a plugin ID or native module list.
+ */
+export class LazyPlugin implements BridgePluginFactory {
+  private readonly createFn: () => BridgePlugin;
+
+  constructor(create: () => BridgePlugin) {
+    this.createFn = create;
+  }
+
+  create(): BridgePlugin {
+    return this.createFn();
+  }
+}

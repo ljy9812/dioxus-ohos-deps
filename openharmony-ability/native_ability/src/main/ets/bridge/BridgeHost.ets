@@ -1,0 +1,509 @@
+import common from "@ohos.app.ability.common";
+import { FrameNode } from "@ohos.arkui.node";
+import { UIContext } from "@ohos.arkui.UIContext";
+import window from "@ohos.window";
+import {
+  ApplicationLifecycle,
+  BridgeComponentTouchEvent,
+  BridgeLifecycleEvent,
+  BridgePluginDeclaration,
+  BridgePluginFactory,
+  BridgeSurfaceRegion,
+  KeyEventPayload,
+} from "../ability/type";
+import { WindowRectSnapshot } from "../window/WindowEventTypes";
+import { isBridgeIdentifier } from "./BridgeValidator";
+import { ComponentWindowBindingInfo, ComponentWindowChannel } from "./BridgeComponentHost";
+import {
+  BridgeLifecycleSink,
+  BridgeMainThreadEventSink,
+  BridgeSessionHost,
+  MAX_WINDOW_ID,
+  WINDOW_ID_BASE_STRIDE,
+} from "./BridgeSessionHost";
+
+export type { ComponentWindowBindingInfo, ComponentWindowChannel };
+const MAX_WINDOW_ID_MODULE_INDEX = Math.floor(
+  (MAX_WINDOW_ID - WINDOW_ID_BASE_STRIDE) / WINDOW_ID_BASE_STRIDE,
+);
+
+/**
+ * Internal session registry (NOT exported from `native_ability/index.ets`).
+ * Keyed by a NativeAbility-created session so stale calls cannot reach a recreated Ability.
+ */
+export class BridgeHostRegistry {
+  private static readonly sessions: Map<string, Map<string, BridgeSessionHost>> = new Map();
+  private static readonly moduleOwners: Map<string, string> = new Map();
+  private static readonly sessionWindowRangeClosingListeners: Set<
+    (minWindowId: number, maxWindowId: number) => void
+  > = new Set();
+  private static nextSession: number = 1;
+  private static nextModuleIndex: number = 0;
+
+  static prepare(
+    moduleNames: string[],
+    abilityContext: common.UIAbilityContext,
+    factories: BridgePluginFactory[],
+    initialWantUri: string = "",
+    findWindow?: (name: string) => window.Window,
+  ): string {
+    const sessionId = `bridge-${Date.now()}-${BridgeHostRegistry.nextSession++}`;
+    const hosts: Map<string, BridgeSessionHost> = new Map();
+    if (moduleNames.length === 0) {
+      throw new Error("NativeAbility must declare at least one native module");
+    }
+    const requestedModules: Map<string, boolean> = new Map();
+    for (const moduleName of moduleNames) {
+      if (!isBridgeIdentifier(moduleName)) {
+        throw new Error(`Invalid native module name '${moduleName}'`);
+      }
+      if (requestedModules.has(moduleName)) {
+        throw new Error(`Native module '${moduleName}' is declared more than once for one Ability`);
+      }
+      requestedModules.set(moduleName, true);
+      const owner = BridgeHostRegistry.moduleOwners.get(moduleName);
+      if (owner !== undefined) {
+        throw new Error(
+          `Native module '${moduleName}' already belongs to active Ability session '${owner}'; use a distinct native module for another Ability`,
+        );
+      }
+    }
+    if (BridgeHostRegistry.nextModuleIndex + moduleNames.length - 1 > MAX_WINDOW_ID_MODULE_INDEX) {
+      throw new Error(
+        `Window ID range exhausted: cannot allocate a unique windowIdBase within 0..${MAX_WINDOW_ID}`,
+      );
+    }
+    const processWideSync = (
+      pluginId: string,
+      event: string,
+      requestTypeName: string,
+      responseTypeName: string,
+      value: ESObject,
+    ): ESObject[] =>
+      BridgeHostRegistry.invokeNativeSyncProcessWide(
+        pluginId,
+        event,
+        requestTypeName,
+        responseTypeName,
+        value,
+      );
+    for (const moduleName of moduleNames) {
+      const windowIdBase = BridgeHostRegistry.nextModuleIndex++ * WINDOW_ID_BASE_STRIDE;
+      hosts.set(
+        moduleName,
+        new BridgeSessionHost(
+          sessionId,
+          moduleName,
+          abilityContext,
+          factories,
+          processWideSync,
+          initialWantUri,
+          windowIdBase,
+          findWindow,
+        ),
+      );
+    }
+    BridgeHostRegistry.sessions.set(sessionId, hosts);
+    for (const moduleName of moduleNames) {
+      BridgeHostRegistry.moduleOwners.set(moduleName, sessionId);
+    }
+    return sessionId;
+  }
+
+  static setLatestWantUri(sessionId: string, uri: string): void {
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (!hosts) return;
+    for (const host of hosts.values()) host.setLatestWantUri(uri);
+  }
+
+  static getWindowIdBase(sessionId: string, moduleName: string): number {
+    return BridgeHostRegistry.host(sessionId, moduleName).windowIdBase;
+  }
+
+  static ownsManagedWindowId(sessionId: string, windowId: number): boolean {
+    if (!sessionId) {
+      return false;
+    }
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (!hosts) {
+      return false;
+    }
+    for (const host of hosts.values()) {
+      if (host.ownsManagedWindowId(windowId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static isSessionWindowActive(sessionId: string, windowId: number): boolean {
+    if (!sessionId) {
+      return false;
+    }
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (!hosts) {
+      return false;
+    }
+    for (const host of hosts.values()) {
+      if (host.isLive() && host.ownsManagedWindowId(windowId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static isWindowIntakePending(windowId: number): boolean {
+    if (!Number.isSafeInteger(windowId) || windowId <= 0 || windowId > MAX_WINDOW_ID) {
+      return false;
+    }
+    for (const hosts of BridgeHostRegistry.sessions.values()) {
+      for (const host of hosts.values()) {
+        if (host.ownsManagedWindowId(windowId)) {
+          return host.isWindowIntakePending(windowId);
+        }
+      }
+    }
+    return false;
+  }
+
+  static markWindowIntakeComplete(windowId: number): void {
+    if (!Number.isSafeInteger(windowId) || windowId <= 0 || windowId > MAX_WINDOW_ID) {
+      return;
+    }
+    for (const hosts of BridgeHostRegistry.sessions.values()) {
+      for (const host of hosts.values()) {
+        if (host.ownsManagedWindowId(windowId)) {
+          host.markWindowIntakeComplete(windowId);
+          return;
+        }
+      }
+    }
+  }
+
+  static onSessionWindowRangeClosing(
+    listener: (minWindowId: number, maxWindowId: number) => void,
+  ): () => void {
+    BridgeHostRegistry.sessionWindowRangeClosingListeners.add(listener);
+    return (): void => {
+      BridgeHostRegistry.sessionWindowRangeClosingListeners.delete(listener);
+    };
+  }
+
+  static findActiveSessionIdForModule(moduleName: string): string {
+    const normalized = moduleName.trim();
+    if (!normalized) {
+      return "";
+    }
+    const sessionId = BridgeHostRegistry.moduleOwners.get(normalized);
+    if (!sessionId) {
+      return "";
+    }
+    const host = BridgeHostRegistry.sessions.get(sessionId)?.get(normalized);
+    return host !== undefined && host.isLive() ? sessionId : "";
+  }
+
+  static async activateAbility(
+    sessionId: string,
+    moduleName: string,
+    event: BridgeLifecycleEvent,
+  ): Promise<void> {
+    await BridgeHostRegistry.host(sessionId, moduleName).activateAbility(event);
+  }
+
+  static configurePlugins(
+    sessionId: string,
+    moduleName: string,
+    declarations: BridgePluginDeclaration[],
+  ): void {
+    BridgeHostRegistry.host(sessionId, moduleName).configurePlugins(declarations);
+  }
+
+  static attachApplicationLifecycle(
+    sessionId: string,
+    moduleName: string,
+    lifecycle: ApplicationLifecycle,
+  ): void {
+    BridgeHostRegistry.host(sessionId, moduleName).attachApplicationLifecycle(lifecycle);
+  }
+
+  static getApplicationLifecycle(
+    sessionId: string,
+    moduleName: string,
+  ): ApplicationLifecycle | undefined {
+    return BridgeHostRegistry.sessions.get(sessionId)?.get(moduleName)?.getApplicationLifecycle();
+  }
+
+  static dispatchComponentTouch(
+    sessionId: string,
+    moduleName: string,
+    event: BridgeComponentTouchEvent,
+  ): void {
+    BridgeHostRegistry.sessions.get(sessionId)?.get(moduleName)?.dispatchComponentTouch(event);
+  }
+
+  static dispatchKeyEvent(sessionId: string, moduleName: string, event: KeyEventPayload): void {
+    BridgeHostRegistry.sessions.get(sessionId)?.get(moduleName)?.dispatchKeyEvent(event);
+  }
+
+  static areAllSessionModulesTracked(
+    sessionId: string,
+    predicate: (moduleName: string) => boolean,
+  ): boolean {
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (hosts === undefined || hosts.size === 0) {
+      return false;
+    }
+    for (const moduleName of hosts.keys()) {
+      if (!predicate(moduleName)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static dispatchCursorPosition(
+    sessionId: string,
+    x: number,
+    y: number,
+    skipModule?: (moduleName: string) => boolean,
+  ): void {
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (!hosts) return;
+    for (const moduleName of hosts.keys()) {
+      if (skipModule?.(moduleName) === true) {
+        continue;
+      }
+      hosts.get(moduleName)?.dispatchCursorPosition(x, y);
+    }
+  }
+
+  static async invokeAsync(
+    sessionId: string,
+    moduleName: string,
+    pluginId: string,
+    action: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+    timeoutMs: number,
+  ): Promise<ESObject> {
+    return await BridgeHostRegistry.host(sessionId, moduleName).invokeAsync(
+      pluginId,
+      action,
+      requestTypeName,
+      responseTypeName,
+      value,
+      timeoutMs,
+    );
+  }
+
+  static invokeSync(
+    sessionId: string,
+    moduleName: string,
+    pluginId: string,
+    action: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+  ): ESObject {
+    return BridgeHostRegistry.host(sessionId, moduleName).invokeSync(
+      pluginId,
+      action,
+      requestTypeName,
+      responseTypeName,
+      value,
+    );
+  }
+
+  static invokeNativeSyncProcessWide(
+    pluginId: string,
+    event: string,
+    requestTypeName: string,
+    responseTypeName: string,
+    value: ESObject,
+  ): ESObject[] {
+    const responses: ESObject[] = [];
+    for (const hosts of BridgeHostRegistry.sessions.values()) {
+      for (const host of hosts.values()) {
+        const response: ESObject | undefined = host.invokeNativeSyncIfActive(
+          pluginId,
+          event,
+          requestTypeName,
+          responseTypeName,
+          value,
+        );
+        if (response !== undefined) responses.push(response);
+      }
+    }
+    return responses;
+  }
+
+  static async setWindowStage(
+    sessionId: string,
+    moduleName: string,
+    windowStage: window.WindowStage,
+  ): Promise<void> {
+    await BridgeHostRegistry.host(sessionId, moduleName).setWindowStage(windowStage);
+  }
+
+  static async clearWindowStage(sessionId: string, moduleName: string): Promise<void> {
+    await BridgeHostRegistry.host(sessionId, moduleName).clearWindowStage();
+  }
+
+  static invalidateWindowStage(sessionId: string, moduleName: string): void {
+    BridgeHostRegistry.sessions.get(sessionId)?.get(moduleName)?.invalidateWindowStage();
+  }
+
+  static async attachComponent(
+    sessionId: string,
+    moduleName: string,
+    componentOwner: string,
+    uiContext: UIContext,
+    root: FrameNode,
+    underlayRoot?: FrameNode,
+    onSurfaceHitExclusions?: (regions: BridgeSurfaceRegion[]) => void,
+  ): Promise<void> {
+    await BridgeHostRegistry.host(sessionId, moduleName).attachComponent(
+      componentOwner,
+      uiContext,
+      root,
+      underlayRoot,
+      onSurfaceHitExclusions,
+    );
+  }
+
+  static async detachComponent(
+    sessionId: string,
+    moduleName: string,
+    componentOwner: string,
+  ): Promise<void> {
+    await BridgeHostRegistry.sessions
+      .get(sessionId)
+      ?.get(moduleName)
+      ?.detachComponent(componentOwner);
+  }
+
+  static getComponentWindowBindingInfo(
+    sessionId: string,
+    moduleName: string,
+  ): ComponentWindowBindingInfo {
+    const host = BridgeHostRegistry.sessions.get(sessionId)?.get(moduleName);
+    if (host === undefined) {
+      return { bound: false, hasChannel: (_channel: ComponentWindowChannel): boolean => false };
+    }
+    return host.getComponentWindowBindingInfo();
+  }
+
+  static hasComponentBoundToWindow(targetWindow: window.Window): boolean {
+    for (const hosts of BridgeHostRegistry.sessions.values()) {
+      for (const host of hosts.values()) {
+        if (host.isComponentBoundToWindow(targetWindow)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static needsComponentWindowRectRefresh(
+    targetWindow: window.Window,
+    snapshot: WindowRectSnapshot,
+  ): boolean {
+    for (const hosts of BridgeHostRegistry.sessions.values()) {
+      for (const host of hosts.values()) {
+        if (host.needsComponentWindowRectRefresh(targetWindow, snapshot)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static refreshComponentWindowRect(
+    targetWindow: window.Window,
+    snapshot?: WindowRectSnapshot,
+    isCurrent?: () => boolean,
+  ): void {
+    for (const hosts of BridgeHostRegistry.sessions.values()) {
+      for (const host of hosts.values()) {
+        if (isCurrent !== undefined && !isCurrent()) {
+          return;
+        }
+        host.refreshComponentWindowRect(targetWindow, snapshot);
+      }
+    }
+  }
+
+  static async emitLifecycle(
+    sessionId: string,
+    moduleName: string,
+    event: BridgeLifecycleEvent,
+  ): Promise<void> {
+    await BridgeHostRegistry.host(sessionId, moduleName).emitLifecycle(event);
+  }
+
+  static attachEventSink(
+    sessionId: string,
+    moduleName: string,
+    mainThreadSink: BridgeMainThreadEventSink | undefined,
+    lifecycleSink?: BridgeLifecycleSink,
+  ): void {
+    BridgeHostRegistry.host(sessionId, moduleName).attachEventSink(mainThreadSink, lifecycleSink);
+  }
+
+  static beginClosing(sessionId: string): void {
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (hosts === undefined) return;
+    for (const host of hosts.values()) host.beginClosing();
+    BridgeHostRegistry.notifySessionWindowRangeClosing(hosts);
+  }
+
+  static async dispose(sessionId: string): Promise<void> {
+    const hosts = BridgeHostRegistry.sessions.get(sessionId);
+    if (!hosts) return;
+    BridgeHostRegistry.sessions.delete(sessionId);
+    try {
+      const values = Array.from(hosts.values());
+      for (const host of values) {
+        host.beginClosing();
+      }
+      BridgeHostRegistry.notifySessionWindowRangeClosing(hosts);
+      await Promise.all(
+        values.map(async (host: BridgeSessionHost): Promise<void> => await host.dispose()),
+      );
+    } finally {
+      for (const moduleName of hosts.keys()) {
+        if (BridgeHostRegistry.moduleOwners.get(moduleName) === sessionId) {
+          BridgeHostRegistry.moduleOwners.delete(moduleName);
+        }
+      }
+      hosts.clear();
+    }
+  }
+
+  private static notifySessionWindowRangeClosing(hosts: Map<string, BridgeSessionHost>): void {
+    if (BridgeHostRegistry.sessionWindowRangeClosingListeners.size === 0) {
+      return;
+    }
+    const listeners = Array.from(BridgeHostRegistry.sessionWindowRangeClosingListeners.values());
+    for (const host of hosts.values()) {
+      const minWindowId = host.windowIdRangeStart();
+      const maxWindowId = host.windowIdRangeEnd();
+      for (const listener of listeners) {
+        try {
+          listener(minWindowId, maxWindowId);
+        } catch {}
+      }
+    }
+  }
+
+  private static host(sessionId: string, moduleName: string): BridgeSessionHost {
+    const host = BridgeHostRegistry.sessions.get(sessionId)?.get(moduleName);
+    if (!host) {
+      throw new Error(
+        `No bridge host for module '${moduleName}'. NativeAbility may have been destroyed or is not hosting this XComponent.`,
+      );
+    }
+    return host;
+  }
+}

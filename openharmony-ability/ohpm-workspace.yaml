@@ -1,0 +1,17 @@
+### ohpm workspace configuration
+### Members are the source packages that participate in workspace: dependency
+### resolution and version management (see ohpm-rs workspace mode).
+
+packages:
+  - "native_ability" # @ohos-rs/ability source package
+  - "plugins/*" # @ohos-rs/ability-plugin-* capability plugins
+
+exclude:
+  - "package" # legacy generated staging; duplicate @ohos-rs/ability name
+  - "demo/.hvigor/**" # hvigor-generated dependencyMap manifests
+  - "**/src/main/cpp/types/**" # generated NAPI .so type-stub packages
+  - "demo/*" # demo entry module(s)
+
+### versioning policy: each workspace package is versioned independently
+version:
+  mode: independent

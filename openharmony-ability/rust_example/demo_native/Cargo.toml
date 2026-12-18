@@ -1,0 +1,35 @@
+[package]
+name = "demo_native"
+version = "1.0.0-beta.3"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openharmony-ability-plugin-accessibility.workspace = true
+napi-ohos = { workspace = true, features = ["tokio_rt", "tokio_sync"] }
+napi-derive-ohos = { workspace = true }
+
+openharmony-ability = { workspace = true }
+openharmony-ability-plugin-audio = { workspace = true }
+openharmony-ability-derive = { workspace = true }
+openharmony-ability-plugin-app-control = { workspace = true }
+openharmony-ability-plugin-files = { workspace = true }
+openharmony-ability-plugin-permission = { workspace = true }
+openharmony-ability-plugin-resource = { workspace = true }
+openharmony-ability-plugin-url = { workspace = true }
+openharmony-ability-plugin-webview = { workspace = true }
+openharmony-ability-plugin-window = { workspace = true }
+openharmony-ability-plugin-deep-link = { workspace = true }
+openharmony-ability-plugin-fault-injection = { workspace = true }
+openharmony-ability-plugin-autostart = { workspace = true }
+ohos-hilog-binding = { workspace = true }
+futures-channel = { workspace = true }
+futures-executor = { workspace = true }
+http = { workspace = true }
+
+[build-dependencies]
+napi-build-ohos = { workspace = true }

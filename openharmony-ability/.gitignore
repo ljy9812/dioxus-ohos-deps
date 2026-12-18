@@ -1,0 +1,22 @@
+target/
+/.cache
+/node_modules
+
+.DS_Store
+.vscode
+*.so
+*.har
+# Legacy generated release staging.
+package/
+dist
+.omc
+.idea
+.hvigor
+.sisyphus
+oh_modules
+build/
+.test/
+
+# ── build/diagnostic artifacts ──
+*.log
+nul
