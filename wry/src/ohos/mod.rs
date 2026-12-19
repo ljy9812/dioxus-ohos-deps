@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 
 use super::WebViewAttributes;
 use crate::{
@@ -26,15 +26,17 @@ pub use openharmony_ability_plugin_webview::WebviewBridgePlugin;
 
 /// Process-global app handle backing wry's synchronous bridge paths
 /// ([`refresh_url_cache_from_bridge`] and the thread classification in
-/// [`ohos_main_thread_status`]). Set once by [`set_ohos_app`].
-///
-/// The handle is process-global: the first [`set_ohos_app`] call wins and
-/// later calls are ignored. It resolves the active session through
-/// `OpenHarmonyApp::bridge()` on every call, so the same app across Ability
-/// sessions (including a re-created session in the same process) is
-/// supported; multiple distinct `OpenHarmonyApp` instances in one process
-/// are not (the first one stays bound).
-static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
+/// [`ohos_main_thread_status`]). Refreshed by every [`set_ohos_app`] call so
+/// repeated runtime setup always points at the latest Ability session.
+static SYNC_APP: RwLock<Option<OpenHarmonyApp>> = RwLock::new(None);
+
+/// Returns a clone of the app handle most recently stored by [`set_ohos_app`].
+fn sync_app() -> Option<OpenHarmonyApp> {
+  SYNC_APP
+    .read()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .clone()
+}
 
 /// N-API main-thread `Env` captured from the embedding runtime's NAPI init
 /// entry, paired with the bridge session generation it was recorded for.
@@ -161,8 +163,7 @@ pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
 
 /// Generation of the currently active bridge session, if any.
 fn live_bridge_generation() -> Option<u64> {
-  SYNC_APP
-    .get()
+  sync_app()
     .and_then(|app| app.bridge().ok())
     .map(|bridge| bridge.session_generation())
 }
@@ -201,17 +202,26 @@ fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
 /// Also call [`set_ohos_env`] from the NAPI initialization entry so the
 /// main-thread sync `url()` refresh can reach the bridge.
 ///
-/// Process-global handle: calling this twice is harmless but the first call
-/// wins and later calls keep the first app handle. Because the handle
-/// resolves the active bridge session on each use, new Ability sessions of
-/// the same app work without re-calling this.
+/// Repeated calls overwrite the stored app handle (the latest Ability session
+/// wins). The sync bridge plugin is registered only when the app does not
+/// already have it, so re-running setup on the same app is idempotent.
 pub fn set_ohos_app(app: OpenHarmonyApp) {
-  if SYNC_APP.set(app.clone()).is_err() {
-    log::debug!("[wry] set_ohos_app called twice; keeping the first app handle");
-    return;
+  {
+    let mut slot = SYNC_APP
+      .write()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(app.clone());
   }
-  if let Err(e) = app.register_plugin(openharmony_ability_plugin_webview::WebviewSyncBridgePlugin) {
-    log::error!("[wry] failed to register the webview sync bridge: {}", e);
+  match app.registered_plugin::<openharmony_ability_plugin_webview::WebviewSyncBridgePlugin>() {
+    Ok(Some(_)) => {}
+    Ok(None) => {
+      if let Err(e) =
+        app.register_plugin(openharmony_ability_plugin_webview::WebviewSyncBridgePlugin)
+      {
+        log::error!("[wry] failed to register the webview sync bridge: {}", e);
+      }
+    }
+    Err(e) => log::error!("[wry] failed to inspect the webview sync bridge: {}", e),
   }
 }
 
@@ -486,7 +496,7 @@ enum MainThreadStatus {
 /// `Uninitialized`: [`set_ohos_app`] has not been called or the app has no
 /// active bridge session, so no sync call is safe.
 fn ohos_main_thread_status() -> MainThreadStatus {
-  let Some(app) = SYNC_APP.get() else {
+  let Some(app) = sync_app() else {
     return MainThreadStatus::Uninitialized;
   };
   match app.bridge() {
@@ -505,7 +515,7 @@ fn ohos_main_thread_status() -> MainThreadStatus {
 /// (logged as a warning), bridge error -- keeps the cached value: `url()`
 /// never fails just because the sync bridge does.
 fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
-  let Some(app) = SYNC_APP.get() else {
+  let Some(app) = sync_app() else {
     log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
     return;
   };
@@ -1597,7 +1607,7 @@ impl InnerWebView {
     // plugin instance registered on the active session (ability #150 scopes
     // plugin state per session). SYNC_APP only locates the app handle for
     // plugin lookup and the later sync paths.
-    let app = SYNC_APP.get().ok_or_else(|| {
+    let app = sync_app().ok_or_else(|| {
       Error::OpenHarmonyInitError(
         "OHOS app not initialized — call wry::set_ohos_app before building a webview".into(),
       )

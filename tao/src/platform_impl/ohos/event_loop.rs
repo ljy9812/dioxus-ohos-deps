@@ -511,18 +511,23 @@ impl<T: 'static> EventLoop<T> {
   pub(crate) fn new(attributes: &PlatformSpecificEventLoopAttributes) -> Self {
     let (user_events_sender, user_events_receiver) = mpsc::channel();
 
-    let openharmony_app = attributes.openharmony_app.as_ref().expect(
-      "An `OpenHarmonyApp` as passed to lib is required to create an `EventLoop` on \
+    let openharmony_app = attributes
+      .openharmony_app
+      .clone()
+      .or_else(openharmony_ability::current_app)
+      .expect(
+        "An `OpenHarmonyApp` as passed to lib is required to create an `EventLoop` on \
              OpenHarmony or HarmonyNext",
-    );
+      );
 
     let bridge_executor = BridgeExecutor::new();
+    let window_target_app = openharmony_app.clone();
 
     Self {
-      openharmony_app: openharmony_app.clone(),
+      openharmony_app,
       window_target: Arc::new(event_loop::EventLoopWindowTarget {
         p: EventLoopWindowTarget {
-          app: openharmony_app.clone(),
+          app: window_target_app,
           bridge_executor,
           exit: Cell::new(false),
           terminated: Cell::new(false),

@@ -194,6 +194,7 @@ pub fn ability(attr: TokenStream, item: TokenStream) -> TokenStream {
                 // A native module can outlive one UIAbility instance. Configure its module-local
                 // Rust plugin registry exactly once, while still refreshing the per-session init
                 // context and lifecycle handle on every Ability recreation.
+                ::openharmony_ability::set_current_app((*APP).clone());
                 APP_CONFIGURED.get_or_init(|| #fn_name((*APP).clone()));
                 let lifecycle_handle = ::openharmony_ability::create_lifecycle_handle(env, (*APP).clone())?;
                 bridge_guard.disarm();

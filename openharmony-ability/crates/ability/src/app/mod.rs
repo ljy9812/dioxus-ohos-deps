@@ -32,6 +32,23 @@ pub(crate) use surfaces::{RenderSurface, UiRenderSurface};
 static ID: AtomicI64 = AtomicI64::new(0);
 const SAVED_STATE_HEX_PREFIX: &str = "ohos.rs.state.hex.v1:";
 
+/// Process-global latest `OpenHarmonyApp` handle; refreshed on every
+/// [`OpenHarmonyApp::new`] so the event loop can fall back to the current
+/// Ability when no explicit app was configured.
+static CURRENT_APP: RwLock<Option<OpenHarmonyApp>> = RwLock::new(None);
+
+/// Replaces the process-global current Ability handle with `app`.
+pub fn set_current_app(app: OpenHarmonyApp) {
+    let mut guard = CURRENT_APP.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(app);
+}
+
+/// Returns a clone of the process-global current Ability handle, if any.
+pub fn current_app() -> Option<OpenHarmonyApp> {
+    let guard = CURRENT_APP.read().unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
 /// One typed scalar entry extracted from an OpenHarmony `Want.parameters` record.
 #[napi(object)]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -393,7 +410,7 @@ impl Ord for OpenHarmonyApp {
 impl OpenHarmonyApp {
     pub fn new() -> Self {
         let main_thread_id = thread::current().id();
-        Self {
+        let app = Self {
             main_thread_id,
             inner: Arc::new(RwLock::new(OpenHarmonyAppInner::new())),
             event_loop: Arc::new(UiThreadState::new_for_thread(
@@ -419,7 +436,9 @@ impl OpenHarmonyApp {
             cursor_tracker: Arc::new(crate::cursor::CursorTracker::new()),
             #[cfg(feature = "window")]
             window_creation: Arc::new(crate::window::WindowCreationRegistry::new()),
-        }
+        };
+        set_current_app(app.clone());
+        app
     }
 
     /// Returns whether the calling thread is the bound N-API/UI thread.
