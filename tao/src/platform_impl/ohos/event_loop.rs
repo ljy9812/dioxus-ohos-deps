@@ -41,6 +41,14 @@ pub(crate) const THEME_OVERRIDE_LIGHT: u8 = 0;
 pub(crate) const THEME_OVERRIDE_DARK: u8 = 1;
 pub(crate) const THEME_OVERRIDE_FOLLOW: u8 = 2;
 pub(crate) static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(THEME_OVERRIDE_FOLLOW);
+/// Monotonic generation of [`APP_THEME_OVERRIDE`]: every explicit `set_theme`
+/// or creation seed records a new generation. Deferred seed dispatches and
+/// async failure rollbacks compare against it so an older operation can never
+/// overwrite a newer theme intent.
+static APP_THEME_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Serializes override-bits + generation updates so a reader observing a
+/// generation always observes the matching override value.
+static THEME_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Effective theme (override if set, else system color_mode) encoded for the
 /// ThemeChanged dispatch guard (issue Eulogizethesun/tauri#108). u8 pairs with
@@ -479,28 +487,52 @@ fn theme_color_mode(theme: Option<Theme>) -> (u8, i32) {
 /// return. A bare call keeps its legacy contract (intent mirror stands,
 /// reason logged by the caller).
 /// Records the global theme override intent and returns the bridge color-mode
-/// value. Used both by the immediate [`spawn_set_app_theme`] path and by the
-/// creation-time deferred theme seed (the intent is visible in `theme()` right
-/// away even while the bridge call waits in the queue).
-pub(crate) fn record_theme_override(theme: Option<Theme>) -> i32 {
+/// value together with the generation token of this write. Used both by the
+/// immediate [`spawn_set_app_theme`] path and by the creation-time deferred
+/// theme seed (the intent is visible in `theme()` right away even while the
+/// bridge call waits in the queue).
+pub(crate) fn record_theme_override(theme: Option<Theme>) -> (i32, u64) {
+  let _guard = THEME_OVERRIDE_LOCK
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
   let (override_bits, mode_i32) = theme_color_mode(theme);
-  APP_THEME_OVERRIDE.store(override_bits, Ordering::Relaxed);
-  mode_i32
+  APP_THEME_OVERRIDE.store(override_bits, Ordering::Release);
+  let generation = APP_THEME_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+  (mode_i32, generation)
 }
 
-pub(crate) fn spawn_set_app_theme(
+/// Whether `generation` is still the latest recorded theme override.
+pub(crate) fn theme_override_is_current(generation: u64) -> bool {
+  APP_THEME_GENERATION.load(Ordering::Acquire) == generation
+}
+
+/// Rolls the override back to FOLLOW only when no newer intent superseded it.
+fn rollback_theme_override_if_current(generation: u64) {
+  let _guard = THEME_OVERRIDE_LOCK
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if APP_THEME_GENERATION.load(Ordering::Acquire) == generation {
+    APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Release);
+  }
+}
+
+/// Dispatches a previously recorded color-mode request. The caller already
+/// wrote [`APP_THEME_OVERRIDE`] with `generation` (immediate path) or captured
+/// the seed generation (deferred creation seed); this function only performs
+/// the bridge call and rolls back on async failure while still current.
+fn spawn_theme_mode(
   app: &OpenHarmonyApp,
   executor: &BridgeExecutor,
-  theme: Option<Theme>,
+  mode_i32: i32,
+  generation: u64,
   receipt: Option<ThemeReceipt>,
 ) -> Result<(), String> {
-  let mode_i32 = record_theme_override(theme);
   let client = match openharmony_ability_plugin_app_control::AppControlClient::new(app) {
     Ok(client) => client,
     Err(e) => {
       let reason = format!("app-control client unavailable: {:?}", e);
       if let Some(receipt) = receipt {
-        APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+        rollback_theme_override_if_current(generation);
         receipt(false);
       }
       return Err(reason);
@@ -518,7 +550,7 @@ pub(crate) fn spawn_set_app_theme(
           "[tao-ohos] setColorMode failed on the deferred ArkTS tick — rolling the theme override back to follow-system: {:?}",
           e
         );
-        APP_THEME_OVERRIDE.store(THEME_OVERRIDE_FOLLOW, Ordering::Relaxed);
+        rollback_theme_override_if_current(generation);
         if let Some(receipt) = receipt {
           receipt(false);
         }
@@ -526,6 +558,29 @@ pub(crate) fn spawn_set_app_theme(
     }
   });
   Ok(())
+}
+
+pub(crate) fn spawn_set_app_theme(
+  app: &OpenHarmonyApp,
+  executor: &BridgeExecutor,
+  theme: Option<Theme>,
+  receipt: Option<ThemeReceipt>,
+) -> Result<(), String> {
+  let (mode_i32, generation) = record_theme_override(theme);
+  spawn_theme_mode(app, executor, mode_i32, generation, receipt)
+}
+
+/// Replays a creation-time `preferred_theme` seed without touching the global
+/// override again. The caller must have checked
+/// [`theme_override_is_current`] immediately before this call so a newer
+/// `set_theme` is never overwritten.
+pub(crate) fn spawn_seed_app_theme(
+  app: &OpenHarmonyApp,
+  executor: &BridgeExecutor,
+  mode_i32: i32,
+  generation: u64,
+) -> Result<(), String> {
+  spawn_theme_mode(app, executor, mode_i32, generation, None)
 }
 
 /// Shared monitor_from_point: hit-test the point against every display's

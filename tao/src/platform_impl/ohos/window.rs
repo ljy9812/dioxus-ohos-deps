@@ -19,8 +19,8 @@ use crate::window::{self, Fullscreen, ResizeDirection, Theme, WindowSizeConstrai
 
 use super::event_loop::{
   cursor_position_from_app, effective_theme, monitor_from_point_for_app, record_theme_override,
-  spawn_set_app_theme, window_seeds_focused, BridgeExecutor, EventLoopWindowTarget, HAS_FOCUS,
-  LAST_DISPATCHED_RECTS,
+  spawn_seed_app_theme, spawn_set_app_theme, theme_override_is_current, window_seeds_focused,
+  BridgeExecutor, EventLoopWindowTarget, HAS_FOCUS, LAST_DISPATCHED_RECTS,
 };
 use super::monitor::MonitorHandle;
 
@@ -1402,10 +1402,10 @@ impl Window {
     // (always_on_top + decoration_flags seeding, fullscreen/maximized
     // replay). Everything funnels through the pending-ops queue, so a window
     // whose creation handshake is pending holds them until the handshake
-    // settles. `focused`/`focusable`, `visible`/`window_icon`/
-    // `preferred_theme` stay unconsumed by design (facade disclosure,
-    // specs/ohos-platform-limitations; runtime `set_focusable` is the only
-    // focusability control).
+    // settles. The p3 D8 id-0 creation plan also consumes `focused`,
+    // `focusable`, `visible` and `preferred_theme`; `window_icon` remains
+    // unsupported (warn + ignore). Runtime `set_focusable` stays the
+    // persistent focusability control.
     win.seed_creation_attrs(&window_attrs);
 
     Ok(win)
@@ -1454,12 +1454,14 @@ impl Window {
   /// no-op for set-limits which does not go through requireWindow). Mirrors
   /// wry's `dispatch_or_queue`.
   ///
-  /// The fast path stays synchronous for every window that cannot race: the
-  /// main window (id 0) and unknown ids (UIAbility ids for a fresh tao
-  /// process, zombie ids) all read as ready. Sub-windows are gated from
-  /// `create_os_window` until the ArkTS creation chain settles — but only
-  /// when the ProcessInitializer capability handshake armed the registry
-  /// (stale-HAR builds keep the old fire-and-forget fast path).
+  /// The fast path stays synchronous for every window that cannot race:
+  /// ready ids run inline; unknown ids (UIAbility ids for a fresh tao
+  /// process, zombie ids) read as ready from the ability creation registry,
+  /// while the primary window (id 0) is additionally gated on the ability
+  /// window bridge being resolvable (`app.window().is_ok()`). Sub-windows are
+  /// gated from `create_os_window` until the ArkTS creation chain settles —
+  /// but only when the ProcessInitializer capability handshake armed the
+  /// registry (stale-HAR builds keep the old fire-and-forget fast path).
   fn dispatch_or_queue(&self, op: PendingWindowOp) {
     let Some(window_id) = self.window_id else {
       return;
@@ -1481,10 +1483,11 @@ impl Window {
   /// PR review fix T1: the client-unavailable fallback of
   /// [`Self::spawn_or_queue`] -- same queue, but the future is built at
   /// execution time from a freshly resolved client (see
-  /// [`enqueue_deferred_window_op`], including its coverage boundary for the
-  /// always-ready primary window -- PR#28 review T28-3). The client-available
-  /// fast path in the setters is behavior-identical to before; only the
-  /// previously-dropped `bridge_client() == None` leg now enqueues.
+  /// [`enqueue_deferred_window_op`]). The client-available fast path in the
+  /// setters is behavior-identical to before; only the previously-dropped
+  /// `bridge_client() == None` leg now enqueues. Readiness follows the same
+  /// gate as `dispatch_or_queue` (primary window id 0 waits for the bridge
+  /// client, other windows for the creation handshake).
   fn spawn_or_queue_deferred<F, Fut>(&self, op: &str, make_future: F)
   where
     F: FnOnce(openharmony_ability_plugin_window::WindowClient) -> Fut + Send + 'static,
@@ -1762,8 +1765,10 @@ impl Window {
         };
         // Record the intent immediately so `theme()` reflects it; the bridge
         // call itself is queued until the ability window bridge is available
-        // (same readiness gate as the geometry/background seeds).
-        let _mode = record_theme_override(theme);
+        // (same readiness gate as the geometry/background seeds). Replay only
+        // dispatches the captured mode and skips entirely when a newer
+        // `set_theme` superseded this seed generation.
+        let (mode, generation) = record_theme_override(theme);
         let app = self.app.clone();
         let runtime = self.runtime.clone();
         let ready_app = self.app.clone();
@@ -1771,7 +1776,13 @@ impl Window {
           0,
           move |id| app_window_ops_ready(&ready_app, id),
           Box::new(move || {
-            if let Err(reason) = spawn_set_app_theme(&app, &runtime, theme, None) {
+            if !theme_override_is_current(generation) {
+              log::debug!(
+                "[tao-ohos] creation preferred_theme seed skipped: a newer set_theme superseded it"
+              );
+              return;
+            }
+            if let Err(reason) = spawn_seed_app_theme(&app, &runtime, mode, generation) {
               log::warn!(
                 "[tao-ohos] set_theme: bridge client not available (bare, intent kept): {}",
                 reason
@@ -2166,30 +2177,47 @@ impl Window {
     // main-window only; below 14, e.g. API-12 deployment baselines, and on
     // sub-windows it is unavailable -> show_window best-effort, the
     // structured warn below still fires).
-    let minimized = self.mirror.minimized.load(Ordering::Acquire);
+    let before = VisibilityMirror {
+      visible: self.mirror.visible.load(Ordering::Acquire),
+      minimized: self.mirror.minimized.load(Ordering::Acquire),
+    };
+    let minimized = before.minimized;
     // Show intent (T28-4 mirror contract): pairs with the hide intent write
     // in the false leg -- is_visible() must not stay false after the window
-    // is shown again.
+    // is shown again. The fallback restores the pre-call snapshot when the
+    // deferred op is dropped at replay (mirror of the hide fallback).
     self.mirror.visible.store(true, Ordering::Release);
+    let fallback_mirror = Arc::clone(&self.mirror);
     // TODO(A1): replace with AppControlExt::show_ability(env) when A1 adds the action
-    self.spawn_or_queue_deferred("set_visible", move |client| async move {
-      if minimized {
-        if let Err(e) = client.restore_window(window_id).await {
+    self.spawn_or_queue_deferred_with_fallback(
+      "set_visible",
+      move |client| async move {
+        if minimized {
+          if let Err(e) = client.restore_window(window_id).await {
+            log::warn!(
+              "[tao-ohos] restore_window failed for window {}: {:?}",
+              window_id,
+              e
+            );
+          }
+        }
+        if let Err(e) = client.show_window(window_id).await {
           log::warn!(
-            "[tao-ohos] restore_window failed for window {}: {:?}",
+            "[tao-ohos] show_window failed for window {}: {:?}",
             window_id,
             e
           );
         }
-      }
-      if let Err(e) = client.show_window(window_id).await {
-        log::warn!(
-          "[tao-ohos] show_window failed for window {}: {:?}",
-          window_id,
-          e
-        );
-      }
-    });
+      },
+      move || {
+        fallback_mirror
+          .visible
+          .store(before.visible, Ordering::Release);
+        fallback_mirror
+          .minimized
+          .store(before.minimized, Ordering::Release);
+      },
+    );
     if minimized {
       self.mirror.minimized.store(false, Ordering::Release);
     }
@@ -3294,6 +3322,10 @@ fn test_is_window_ready(id: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+  /// Serializes the tests that exercise the real id-0 queue/readiness entry
+  /// (id 0 is a shared registry key, so they cannot run concurrently).
+  static ID0_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
   fn test_drain_ready_pending_window_ops() {
     drain_ready_pending_window_ops_with(test_is_window_ready);
   }
@@ -3851,7 +3883,7 @@ mod tests {
   /// visible/minimized mirrors must roll back instead of staying stuck hidden.
   #[test]
   fn ut_set_visible_false_unresolvable_bridge_rolls_back_mirror() {
-    const FALLBACK_ID: i64 = i64::MAX - 38;
+    const FALLBACK_ID: i64 = i64::MAX - 40;
     test_unregister_pending_float(FALLBACK_ID);
     drop_pending_window_ops(FALLBACK_ID);
 
@@ -3888,6 +3920,53 @@ mod tests {
       .lock()
       .expect("PENDING_WINDOW_OPS poisoned")
       .contains_key(&FALLBACK_ID);
+    assert!(!queued_ops, "the unresolvable op must not stay queued");
+  }
+
+  /// UT for the show fallback mirror: when a deferred show op is dropped
+  /// because the bridge client never resolves, the optimistic visible/minimized
+  /// mirror must roll back to the pre-call snapshot instead of staying shown.
+  #[test]
+  fn ut_set_visible_true_unresolvable_bridge_rolls_back_mirror() {
+    const SHOW_FALLBACK_ID: i64 = i64::MAX - 41;
+    test_unregister_pending_float(SHOW_FALLBACK_ID);
+    drop_pending_window_ops(SHOW_FALLBACK_ID);
+
+    let mirror = Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, false));
+    mirror.visible.store(false, Ordering::Release);
+    mirror.minimized.store(true, Ordering::Release);
+    let window = Window {
+      app: OpenHarmonyApp::new(),
+      window_id: Some(SHOW_FALLBACK_ID),
+      kind: OHOSWindowKind::SubWindow,
+      window_client: std::sync::Mutex::new(None),
+      bridge_refetch_warned: AtomicBool::new(false),
+      runtime: BridgeExecutor::test_executor(),
+      mirror: mirror.clone(),
+      decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
+      transparent: false,
+      always_on_top: AtomicBool::new(false),
+      decoration_flags: AtomicU8::new(15),
+      min_inner_width: AtomicU32::new(0),
+      min_inner_height: AtomicU32::new(0),
+      max_inner_width: AtomicU32::new(0),
+      max_inner_height: AtomicU32::new(0),
+    };
+    window.set_visible(true);
+
+    assert!(
+      !mirror.visible.load(Ordering::Acquire),
+      "dropped show op must restore the visible mirror"
+    );
+    assert!(
+      mirror.minimized.load(Ordering::Acquire),
+      "dropped show op must restore the minimized mirror"
+    );
+    let queued_ops = PENDING_WINDOW_OPS
+      .lock()
+      .expect("PENDING_WINDOW_OPS poisoned")
+      .contains_key(&SHOW_FALLBACK_ID);
     assert!(!queued_ops, "the unresolvable op must not stay queued");
   }
 
@@ -4183,6 +4262,9 @@ mod tests {
   /// ability window bridge is still unresolvable.
   #[test]
   fn ut_first_uiability_seeds_geometry() {
+    let _guard = ID0_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
     const MAIN_ID: i64 = 0;
     test_unregister_pending_float(MAIN_ID);
     drop_pending_window_ops(MAIN_ID);
@@ -4239,6 +4321,9 @@ mod tests {
   /// sentinel client.
   #[test]
   fn ut_id0_deferred_seed_holds_while_bridge_down_and_replays_after_ready() {
+    let _guard = ID0_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
     const HELD_ID: i64 = 0;
     drop_pending_window_ops(HELD_ID);
     let bridge_up = Arc::new(AtomicBool::new(false));
@@ -4311,6 +4396,77 @@ mod tests {
     assert!(
       !still_queued,
       "replayed id 0 seed must be removed from the queue"
+    );
+  }
+
+  /// UT for theme ordering: an id-0 creation `preferred_theme` seed queued
+  /// while the bridge is down must not overwrite a newer explicit
+  /// `set_theme` when the seed finally replays.
+  #[test]
+  fn ut_id0_theme_seed_replay_skips_after_newer_set_theme() {
+    let _guard = ID0_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    use super::super::event_loop::{
+      APP_THEME_OVERRIDE, THEME_OVERRIDE_DARK, THEME_OVERRIDE_FOLLOW, THEME_OVERRIDE_LIGHT,
+    };
+    const MAIN_ID: i64 = 0;
+    test_unregister_pending_float(MAIN_ID);
+    drop_pending_window_ops(MAIN_ID);
+
+    let window = Window {
+      app: OpenHarmonyApp::new(),
+      window_id: Some(MAIN_ID),
+      kind: OHOSWindowKind::UIAbility,
+      window_client: std::sync::Mutex::new(None),
+      bridge_refetch_warned: AtomicBool::new(false),
+      runtime: BridgeExecutor::test_executor(),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::UIAbility, true)),
+      decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(None),
+      transparent: false,
+      always_on_top: AtomicBool::new(false),
+      decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
+      min_inner_width: AtomicU32::new(0),
+      min_inner_height: AtomicU32::new(0),
+      max_inner_width: AtomicU32::new(0),
+      max_inner_height: AtomicU32::new(0),
+    };
+    let mut attrs = window::WindowAttributes::default();
+    attrs.preferred_theme = Some(Theme::Dark);
+    window.seed_creation_attrs(&attrs);
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Acquire),
+      THEME_OVERRIDE_DARK,
+      "creation seed records its theme intent immediately"
+    );
+
+    window.set_theme(Some(Theme::Light));
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Acquire),
+      THEME_OVERRIDE_LIGHT,
+      "explicit set_theme supersedes the queued seed intent"
+    );
+
+    drain_ready_pending_window_ops_with(|id| {
+      ohos_pure::window_ops_ready(id, test_is_window_ready(id), true)
+    });
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Acquire),
+      THEME_OVERRIDE_LIGHT,
+      "stale seed replay must not overwrite the newer set_theme intent"
+    );
+    let still_queued = PENDING_WINDOW_OPS
+      .lock()
+      .expect("PENDING_WINDOW_OPS poisoned")
+      .contains_key(&MAIN_ID);
+    assert!(!still_queued, "replayed seed ops must leave the queue");
+
+    let _ = record_theme_override(None);
+    assert_eq!(
+      APP_THEME_OVERRIDE.load(Ordering::Acquire),
+      THEME_OVERRIDE_FOLLOW,
+      "test cleanup restores the global override"
     );
   }
 

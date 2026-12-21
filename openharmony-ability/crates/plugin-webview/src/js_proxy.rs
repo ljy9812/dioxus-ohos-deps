@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 
 use napi_ohos::{Error, Result};
@@ -13,6 +16,11 @@ use crate::{client::WebviewClient, session::WebviewSessionState};
 
 type ProxyCallback = Arc<Mutex<Box<dyn FnMut(String, Vec<String>) + Send + 'static>>>;
 
+/// Process-unique identity for each queued declaration, so a failed install
+/// removes exactly its own entry even when concurrent registrations share the
+/// same object/method names.
+static NEXT_DECLARATION_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone)]
 struct ProxyMethod {
     name: String,
@@ -21,6 +29,7 @@ struct ProxyMethod {
 
 #[derive(Clone)]
 pub(crate) struct ProxyDeclaration {
+    id: u64,
     webview_id: String,
     object_name: String,
     methods: Vec<ProxyMethod>,
@@ -117,15 +126,10 @@ impl WebviewJavascriptProxyBuilder {
                         Some(declarations) => {
                             // Remove exactly the declaration that failed to install;
                             // concurrent registrations may have appended after it.
-                            if let Some(pos) = declarations.iter().rposition(|existing| {
-                                existing.object_name == declaration.object_name
-                                    && existing.methods.len() == declaration.methods.len()
-                                    && existing
-                                        .methods
-                                        .iter()
-                                        .zip(&declaration.methods)
-                                        .all(|(left, right)| left.name == right.name)
-                            }) {
+                            if let Some(pos) = declarations
+                                .iter()
+                                .rposition(|existing| existing.id == declaration.id)
+                            {
                                 declarations.remove(pos);
                             }
                             declarations.is_empty()
@@ -164,6 +168,7 @@ impl WebviewJavascriptProxyBuilder {
             ));
         }
         Ok(ProxyDeclaration {
+            id: NEXT_DECLARATION_ID.fetch_add(1, Ordering::Relaxed),
             webview_id: self.webview_id,
             object_name: self.object_name,
             methods: self.methods,
