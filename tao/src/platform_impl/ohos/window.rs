@@ -1784,7 +1784,7 @@ impl Window {
             }
             if let Err(reason) = spawn_seed_app_theme(&app, &runtime, mode, generation) {
               log::warn!(
-                "[tao-ohos] set_theme: bridge client not available (bare, intent kept): {}",
+                "[tao-ohos] creation preferred_theme seed: bridge client not available: {}",
                 reason
               );
             }
@@ -2187,6 +2187,9 @@ impl Window {
     // is shown again. The fallback restores the pre-call snapshot when the
     // deferred op is dropped at replay (mirror of the hide fallback).
     self.mirror.visible.store(true, Ordering::Release);
+    if minimized {
+      self.mirror.minimized.store(false, Ordering::Release);
+    }
     let fallback_mirror = Arc::clone(&self.mirror);
     // TODO(A1): replace with AppControlExt::show_ability(env) when A1 adds the action
     self.spawn_or_queue_deferred_with_fallback(
@@ -2218,9 +2221,6 @@ impl Window {
           .store(before.minimized, Ordering::Release);
       },
     );
-    if minimized {
-      self.mirror.minimized.store(false, Ordering::Release);
-    }
   }
 
   pub fn set_focus(&self) {
@@ -3322,8 +3322,9 @@ fn test_is_window_ready(id: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-  /// Serializes the tests that exercise the real id-0 queue/readiness entry
-  /// (id 0 is a shared registry key, so they cannot run concurrently).
+  /// Serializes every test that touches the global `PENDING_WINDOW_OPS`
+  /// registry through a drain or the shared id-0 key; drains scan all ready
+  /// ids, so tests cannot overlap without stealing each other's entries.
   static ID0_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
   fn test_drain_ready_pending_window_ops() {
@@ -3393,6 +3394,9 @@ mod tests {
   // value keep the static registries collision-free under parallel tests.
   #[test]
   fn pending_window_ops_hold_replay_and_drop() {
+    let _guard = ID0_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
     const HELD_ID: i64 = i64::MAX - 1;
     const DROPPED_ID: i64 = i64::MAX - 2;
     let queue = || {
@@ -3474,6 +3478,9 @@ mod tests {
   /// dispatch-free.
   #[test]
   fn ut_creation_seed_always_on_top_holds_in_queue_before_ready() {
+    let _guard = ID0_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
     const HELD_ID: i64 = i64::MAX - 11;
     // Idempotent reset so a previously failed run cannot leak registry
     // entries that would pin these ids as "not ready".
@@ -4374,11 +4381,12 @@ mod tests {
 
     bridge_up.store(true, Ordering::SeqCst);
     let ready_now = |id: i64| {
-      ohos_pure::window_ops_ready(
-        id,
-        test_is_window_ready(id),
-        bridge_up.load(Ordering::Acquire),
-      )
+      id == HELD_ID
+        && ohos_pure::window_ops_ready(
+          id,
+          test_is_window_ready(id),
+          bridge_up.load(Ordering::Acquire),
+        )
     };
     drain_ready_pending_window_ops_with(ready_now);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -4409,6 +4417,7 @@ mod tests {
       .unwrap_or_else(|poisoned| poisoned.into_inner());
     use super::super::event_loop::{
       APP_THEME_OVERRIDE, THEME_OVERRIDE_DARK, THEME_OVERRIDE_FOLLOW, THEME_OVERRIDE_LIGHT,
+      THEME_SEED_DISPATCH_ATTEMPTS,
     };
     const MAIN_ID: i64 = 0;
     test_unregister_pending_float(MAIN_ID);
@@ -4448,9 +4457,15 @@ mod tests {
       "explicit set_theme supersedes the queued seed intent"
     );
 
+    let seed_attempts_before = THEME_SEED_DISPATCH_ATTEMPTS.load(Ordering::Relaxed);
     drain_ready_pending_window_ops_with(|id| {
-      ohos_pure::window_ops_ready(id, test_is_window_ready(id), true)
+      id == MAIN_ID && ohos_pure::window_ops_ready(id, test_is_window_ready(id), true)
     });
+    assert_eq!(
+      THEME_SEED_DISPATCH_ATTEMPTS.load(Ordering::Relaxed),
+      seed_attempts_before,
+      "stale seed must not reach the theme dispatch seam"
+    );
     assert_eq!(
       APP_THEME_OVERRIDE.load(Ordering::Acquire),
       THEME_OVERRIDE_LIGHT,
@@ -4542,6 +4557,9 @@ mod tests {
   /// structured warn without dispatching.
   #[test]
   fn ut_deferred_seed_queues_while_bridge_down_and_replays_after_handshake() {
+    let _guard = ID0_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
     const HELD_ID: i64 = i64::MAX - 21;
     const DEGRADED_ID: i64 = i64::MAX - 22;
     let queue = || {

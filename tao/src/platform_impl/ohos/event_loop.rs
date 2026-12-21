@@ -46,9 +46,13 @@ pub(crate) static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(THEME_OVERRIDE_FO
 /// async failure rollbacks compare against it so an older operation can never
 /// overwrite a newer theme intent.
 static APP_THEME_GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Serializes override-bits + generation updates so a reader observing a
-/// generation always observes the matching override value.
+/// Serializes override-bits + generation updates and generation-checked
+/// dispatches so a stale seed can never enqueue after a newer `set_theme`.
 static THEME_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Test seam: counts attempts to dispatch a creation theme seed so device UTs
+/// can prove a superseded seed never reaches the bridge path.
+#[cfg(test)]
+pub(crate) static THEME_SEED_DISPATCH_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 /// Effective theme (override if set, else system color_mode) encoded for the
 /// ThemeChanged dispatch guard (issue Eulogizethesun/tauri#108). u8 pairs with
@@ -538,25 +542,48 @@ fn spawn_theme_mode(
       return Err(reason);
     }
   };
-  executor.spawn(async move {
-    match client.set_color_mode(mode_i32).await {
-      Ok(()) => {
-        if let Some(receipt) = receipt {
-          receipt(true);
-        }
+  {
+    let _guard = THEME_OVERRIDE_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !theme_override_is_current(generation) {
+      drop(_guard);
+      if let Some(receipt) = receipt {
+        receipt(false);
       }
-      Err(e) => {
-        log::error!(
-          "[tao-ohos] setColorMode failed on the deferred ArkTS tick — rolling the theme override back to follow-system: {:?}",
-          e
+      return Ok(());
+    }
+    executor.spawn(async move {
+      // Re-check inside the spawned future: even if a newer `set_theme`
+      // lands after this spawn, the stale request must not reach ArkWeb.
+      if !theme_override_is_current(generation) {
+        log::debug!(
+          "[tao-ohos] stale setColorMode skipped: a newer theme intent superseded it"
         );
-        rollback_theme_override_if_current(generation);
         if let Some(receipt) = receipt {
           receipt(false);
         }
+        return;
       }
-    }
-  });
+      match client.set_color_mode(mode_i32).await {
+        Ok(()) => {
+          if let Some(receipt) = receipt {
+            receipt(true);
+          }
+        }
+        Err(e) => {
+          log::error!(
+            "[tao-ohos] setColorMode failed on the deferred ArkTS tick — rolling the theme override back to follow-system: {:?}",
+            e
+          );
+          rollback_theme_override_if_current(generation);
+          if let Some(receipt) = receipt {
+            receipt(false);
+          }
+        }
+      }
+    });
+  }
   Ok(())
 }
 
@@ -580,6 +607,8 @@ pub(crate) fn spawn_seed_app_theme(
   mode_i32: i32,
   generation: u64,
 ) -> Result<(), String> {
+  #[cfg(test)]
+  THEME_SEED_DISPATCH_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
   spawn_theme_mode(app, executor, mode_i32, generation, None)
 }
 

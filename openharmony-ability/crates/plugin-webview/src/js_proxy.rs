@@ -414,6 +414,40 @@ mod tests {
     }
 
     #[test]
+    fn build_in_session_install_failure_keeps_concurrent_same_name_declaration() {
+        let session = Arc::new(WebviewSessionState::default());
+        {
+            let mut state = session.proxies.lock().unwrap();
+            state
+                .attached_webviews
+                .insert("web".to_owned(), "tag-1".to_owned());
+        }
+        let first_id = Arc::new(Mutex::new(None));
+        let first_id_capture = first_id.clone();
+        WebviewJavascriptProxyBuilder::new("web", "native")
+            .add_method("echo", |_tag, _arguments| {})
+            .build_in_session_with(&session, move |_, declaration, _, _| {
+                *first_id_capture.lock().unwrap() = Some(declaration.id);
+                Ok(())
+            })
+            .unwrap();
+        let result = WebviewJavascriptProxyBuilder::new("web", "native")
+            .add_method("echo", |_tag, _arguments| {})
+            .build_in_session_with(&session, |_, _, _, _| {
+                Err(Error::from_reason("injected install failure"))
+            });
+        assert!(result.is_err());
+        let state = session.proxies.lock().unwrap();
+        let declarations = state.declarations.get("web").unwrap();
+        assert_eq!(declarations.len(), 1);
+        assert_eq!(
+            Some(declarations[0].id),
+            *first_id.lock().unwrap(),
+            "failed install must remove only its own declaration"
+        );
+    }
+
+    #[test]
     fn build_in_session_install_failure_tolerates_already_removed_declaration() {
         let session = Arc::new(WebviewSessionState::default());
         {
