@@ -368,7 +368,7 @@ impl WindowClient {
 
     /// Keeps the window above all others. On API 14+, requires the
     /// `ohos.permission.WINDOW_TOPMOST` permission (platform errors propagate).
-    /// On API < 14, the ArkTS side logs a warning and returns as a no-op.
+    /// On API < 14, returns an explicit `Err` (`ensure_topmost_supported`).
     pub async fn set_window_topmost(&self, window_id: i64, topmost: bool) -> Result<()> {
         validate_window_id(window_id)?;
         ensure_topmost_supported(

@@ -478,14 +478,23 @@ fn theme_color_mode(theme: Option<Theme>) -> (u8, i32) {
 /// the override is rolled back and the receipt fires `false` before the
 /// return. A bare call keeps its legacy contract (intent mirror stands,
 /// reason logged by the caller).
+/// Records the global theme override intent and returns the bridge color-mode
+/// value. Used both by the immediate [`spawn_set_app_theme`] path and by the
+/// creation-time deferred theme seed (the intent is visible in `theme()` right
+/// away even while the bridge call waits in the queue).
+pub(crate) fn record_theme_override(theme: Option<Theme>) -> i32 {
+  let (override_bits, mode_i32) = theme_color_mode(theme);
+  APP_THEME_OVERRIDE.store(override_bits, Ordering::Relaxed);
+  mode_i32
+}
+
 pub(crate) fn spawn_set_app_theme(
   app: &OpenHarmonyApp,
   executor: &BridgeExecutor,
   theme: Option<Theme>,
   receipt: Option<ThemeReceipt>,
 ) -> Result<(), String> {
-  let (override_bits, mode_i32) = theme_color_mode(theme);
-  APP_THEME_OVERRIDE.store(override_bits, Ordering::Relaxed);
+  let mode_i32 = record_theme_override(theme);
   let client = match openharmony_ability_plugin_app_control::AppControlClient::new(app) {
     Ok(client) => client,
     Err(e) => {
@@ -4524,11 +4533,9 @@ mod tests {
   #[test]
   fn ut_missing_app_run_returns_zero() {
     let mut event_loop = EventLoop::<()>::new(&PlatformSpecificEventLoopAttributes::default());
-    if event_loop.init_error.is_none() {
-      // A current app is installed in this process; the missing-app path
-      // cannot be exercised without clearing it.
-      return;
-    }
+    // Force the missing-app error path even when the test process already has
+    // an ability app installed.
+    event_loop.init_error = Some(crate::ohos_pure::event_loop_init_error());
     let called = Arc::new(AtomicBool::new(false));
     let called_clone = called.clone();
     let code = event_loop.run_return(move |_, _, _| {

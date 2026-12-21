@@ -88,6 +88,18 @@ pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Combined readiness predicate for queued window ops.
+///
+/// The window creation handshake must be complete for every window; in
+/// addition, the primary window (id 0) has no ArkTS creation handshake to
+/// await, so its ops are only ready once the ability window bridge client can
+/// already be resolved (`app.window().is_ok()`). Without this gate the
+/// creation seeds for id 0 would execute while the bridge is still down and be
+/// dropped instead of being replayed once it becomes available.
+pub(crate) fn window_ops_ready(window_id: i64, creation_ready: bool, bridge_ready: bool) -> bool {
+  creation_ready && (window_id != 0 || bridge_ready)
+}
+
 /// Decision for an asynchronous window setter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeferredOutcome {
@@ -410,6 +422,15 @@ mod tests {
       *guard = "ok".to_owned();
     }
     assert_eq!(lock_or_recover(&mutex).as_str(), "ok");
+  }
+
+  #[test]
+  fn window_ops_ready_gates_primary_window_on_bridge() {
+    assert!(!window_ops_ready(0, true, false));
+    assert!(window_ops_ready(0, true, true));
+    assert!(!window_ops_ready(0, false, true));
+    assert!(window_ops_ready(7, true, false));
+    assert!(!window_ops_ready(7, false, false));
   }
 
   #[test]

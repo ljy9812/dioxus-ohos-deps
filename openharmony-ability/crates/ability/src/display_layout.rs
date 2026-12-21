@@ -199,7 +199,7 @@ fn snapshot_of(info: &DisplayInfo) -> DisplaySnapshot {
         height: info.height.max(0) as u32,
         refresh_rate: info.refresh_rate,
         supported_refresh_rates,
-        scale: info.scaled_density as f64,
+        scale: sanitize_vp(info.scaled_density) as f64,
     }
 }
 
@@ -230,7 +230,7 @@ fn default_display_fallback(id: u32) -> Vec<DisplaySnapshot> {
     let refresh_rate = default_display_refresh_rate().unwrap_or(0);
     let supported_refresh_rates = merge_refresh_rates(cached_rates, refresh_rate);
     let scale = match default_display_scaled_density() {
-        Ok(density) => density as f64,
+        Ok(density) => sanitize_vp(density) as f64,
         Err(error) => {
             crate::warn!("default_display_scaled_density() failed: {error}");
             FALLBACK_VIRTUAL_PIXEL_RATIO as f64

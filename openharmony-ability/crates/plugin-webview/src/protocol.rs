@@ -1260,6 +1260,12 @@ fn install_https_declaration(
                     abort_shared_resource_handle(&shared);
                     return;
                 };
+                if session.is_retired() {
+                    // Controller detached while the body was streaming: drop the
+                    // stale request instead of invoking a retired session.
+                    abort_shared_resource_handle(&shared);
+                    return;
+                }
                 let body = match body {
                     Ok(body) => Some(body),
                     Err(_) => {

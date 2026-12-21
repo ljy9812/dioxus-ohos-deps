@@ -26,6 +26,8 @@ const TAG: string = "WindowPlugin";
 let attentionNotifId: number = 0;
 // Active attention notification id per window, used to cancel/replace requests.
 const attentionNotifIds: Map<number, number> = new Map();
+// Monotonic per-window generation to invalidate in-flight async publishes.
+const attentionGenerations: Map<number, number> = new Map();
 
 interface WindowShadowApi {
   setWindowShadowEnabled?: (enable: boolean) => Promise<void>;
@@ -43,6 +45,7 @@ function assertCallActive(context: BridgeCallContext): void {
 }
 
 function cancelUserAttention(windowId: number): void {
+  attentionGenerations.set(windowId, (attentionGenerations.get(windowId) ?? 0) + 1);
   const existing = attentionNotifIds.get(windowId);
   if (existing === undefined) {
     return;
@@ -108,12 +111,32 @@ export function requestUserAttention(
       },
     },
   };
+  // Generation per window: an async publish from an older request must not
+  // overwrite or resurrect attention state after a newer cancel/request.
+  const generation = (attentionGenerations.get(windowId) ?? 0) + 1;
+  attentionGenerations.set(windowId, generation);
   const doPublish = async (retry: boolean): Promise<void> => {
-    if (!context.isActive()) {
+    if (!context.isActive() || attentionGenerations.get(windowId) !== generation) {
       return;
     }
     try {
       await notificationManager.publish(notification);
+      if (attentionGenerations.get(windowId) !== generation) {
+        // A newer cancel/request superseded this publish: cancel the stale
+        // notification instead of recording it as active.
+        try {
+          await notificationManager.cancel(notifId);
+        } catch (err) {
+          hilog.warn(
+            DOMAIN,
+            TAG,
+            "request-user-attention: cancel stale publish failed id=%{public}d code=%{public}s",
+            notifId,
+            String((err as BusinessError)?.code ?? -1),
+          );
+        }
+        return;
+      }
       attentionNotifIds.set(windowId, notifId);
       hilog.info(
         DOMAIN,
@@ -132,10 +155,18 @@ export function requestUserAttention(
         notifId,
         String(code),
       );
-      if (code === 1600004 && !retry && context.isActive()) {
+      if (
+        code === 1600004 &&
+        !retry &&
+        context.isActive() &&
+        attentionGenerations.get(windowId) === generation
+      ) {
         try {
           await notificationManager.requestEnableNotification(context.abilityContext);
-          if (!context.isActive()) {
+          if (
+            !context.isActive() ||
+            attentionGenerations.get(windowId) !== generation
+          ) {
             return;
           }
           hilog.info(

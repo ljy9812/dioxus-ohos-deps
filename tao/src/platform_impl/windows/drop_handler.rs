@@ -78,9 +78,16 @@ impl FileDropHandler {
 
           // Fill path_buf with the null-terminated file name
           let mut path_buf = Vec::with_capacity(str_len);
+          // SAFETY: `path_buf` has capacity `str_len` and DragQueryFileW writes
+          // the null-terminated UTF-16 path into those `str_len` slots before
+          // `set_len` marks them initialized. The transmute only presents the
+          // spare-capacity slice as `&mut [u16]` to the FFI call; no Rust code
+          // reads the slots until after the FFI call and `set_len(str_len)`.
           DragQueryFileW(
             hdrop,
             i,
+            // SAFETY: same invariant as above; the slice is consumed by this
+            // call and no reference escapes.
             std::mem::transmute::<&mut [std::mem::MaybeUninit<u16>], Option<&mut [u16]>>(
               path_buf.spare_capacity_mut(),
             ),

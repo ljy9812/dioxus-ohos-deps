@@ -115,7 +115,19 @@ impl WebviewJavascriptProxyBuilder {
                 if let Ok(mut state) = session.proxies.lock() {
                     let remove_webview = match state.declarations.get_mut(&declaration.webview_id) {
                         Some(declarations) => {
-                            declarations.pop();
+                            // Remove exactly the declaration that failed to install;
+                            // concurrent registrations may have appended after it.
+                            if let Some(pos) = declarations.iter().rposition(|existing| {
+                                existing.object_name == declaration.object_name
+                                    && existing.methods.len() == declaration.methods.len()
+                                    && existing
+                                        .methods
+                                        .iter()
+                                        .zip(&declaration.methods)
+                                        .all(|(left, right)| left.name == right.name)
+                            }) {
+                                declarations.remove(pos);
+                            }
                             declarations.is_empty()
                         }
                         None => false,
