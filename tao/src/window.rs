@@ -977,7 +977,7 @@ impl Window {
   ///   or rejection is arbitrated by the system (device arbitration
   ///   2026-10-21: the main window path is dispatched, not silently no-op'd
   ///   - a rejection surfaces as a warning log carrying the window id and
-  ///   the platform error).
+  ///     the platform error).
   #[inline]
   pub fn set_focusable(&self, focusable: bool) {
     self.window.set_focusable(focusable)

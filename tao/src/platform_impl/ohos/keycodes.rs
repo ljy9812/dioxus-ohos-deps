@@ -529,6 +529,33 @@ pub fn to_physical(keycode: Keycode) -> KeyCode {
   }
 }
 
+/// Reverse scancode table built once from `to_physical` (first match wins).
+static REVERSE_SCANCODE_TABLE: std::sync::OnceLock<std::collections::HashMap<KeyCode, u32>> =
+  std::sync::OnceLock::new();
+
+/// Maps a tao physical `KeyCode` back to its raw OHOS scancode.
+///
+/// `Unidentified(NativeKeyCode::Ohos(raw))` carries the raw code directly;
+/// every other code is looked up in the lazily built reverse table.
+pub fn keycode_to_scancode(code: KeyCode) -> Option<u32> {
+  if let KeyCode::Unidentified(NativeKeyCode::Ohos(raw)) = code {
+    return u32::try_from(raw).ok();
+  }
+  let table = REVERSE_SCANCODE_TABLE.get_or_init(|| {
+    crate::ohos_pure::build_reverse_scancode_table(
+      |raw| to_physical(Keycode::from(raw)),
+      crate::ohos_pure::MAX_OHOS_SCANCODE,
+    )
+  });
+  crate::ohos_pure::find_scancode_for_keycode(table, &code)
+}
+
+/// Converts a raw OHOS scancode to a tao physical `KeyCode`; unmapped codes
+/// keep the raw value as `Unidentified(NativeKeyCode::Ohos(scancode))`.
+pub fn keycode_from_scancode(scancode: u32) -> KeyCode {
+  crate::ohos_pure::keycode_from_scancode_with(scancode, |raw| to_physical(Keycode::from(raw)))
+}
+
 pub fn to_location(keycode: Keycode) -> KeyLocation {
   use openharmony_ability::xcomponent::KeyCode::*;
 

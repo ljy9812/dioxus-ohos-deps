@@ -9,7 +9,7 @@ use napi_ohos::{
 use crate::{
     app::{decode_saved_state, encode_saved_state},
     AvoidArea, AvoidAreaInfo, AvoidAreaType, BridgePluginDeclaration, ContentRect, DisplayPosition,
-    Event, MemoryLevel, OpenHarmonyApp, PluginLifecycleEvent, Rect, SaveSaver, Size,
+    Event, MemoryLevel, OpenHarmonyApp, PluginLifecycleEvent, Rect, ResizeSource, SaveSaver, Size,
     StageEventType, WantParameterEntry,
 };
 
@@ -210,6 +210,7 @@ pub fn create_lifecycle_handle<'a>(
         window_resize_app.emit_event(Event::WindowResize {
             window_id,
             size: Size { width, height },
+            source: ResizeSource::Window,
         });
         Ok(())
     })?;

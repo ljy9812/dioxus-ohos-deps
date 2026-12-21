@@ -401,10 +401,10 @@ export class WebviewPlugin extends AsyncPluginBase {
       if (!req.color) throw new Error("set-background-color.color must not be empty");
       accepted = surface.setBackgroundColor(req.id, req.color);
     } else if (action === "set-web-debugging-access") {
-      if (typeof req.visible !== "boolean") {
-        throw new Error("set-web-debugging-access.visible must be a boolean");
+      if (typeof req.enabled !== "boolean") {
+        throw new Error("set-web-debugging-access.enabled must be a boolean");
       }
-      accepted = surface.setWebDebuggingAccess(req.visible);
+      accepted = surface.setWebDebuggingAccess(req.enabled);
     } else if (action === "remove") {
       accepted = await surface.remove(req.id, context);
     } else {

@@ -24,6 +24,8 @@ const TAG: string = "WindowPlugin";
 // Monotonic notification id for request-user-attention — avoids concurrent
 // calls sharing a fixed id and overwriting each other.
 let attentionNotifId: number = 0;
+// Active attention notification id per window, used to cancel/replace requests.
+const attentionNotifIds: Map<number, number> = new Map();
 
 interface WindowShadowApi {
   setWindowShadowEnabled?: (enable: boolean) => Promise<void>;
@@ -40,7 +42,44 @@ function assertCallActive(context: BridgeCallContext): void {
   }
 }
 
-export function requestUserAttention(windowId: number, context: BridgeCallContext): void {
+function cancelUserAttention(windowId: number): void {
+  const existing = attentionNotifIds.get(windowId);
+  if (existing === undefined) {
+    return;
+  }
+  attentionNotifIds.delete(windowId);
+  try {
+    notificationManager.cancel(existing).catch((err: BusinessError) => {
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        "request-user-attention: cancel failed id=%{public}d code=%{public}s",
+        existing,
+        String(err?.code ?? -1),
+      );
+    });
+  } catch (error) {
+    hilog.warn(
+      DOMAIN,
+      TAG,
+      "request-user-attention: cancel threw id=%{public}d error=%{public}s",
+      existing,
+      String(error),
+    );
+  }
+}
+
+export function requestUserAttention(
+  windowId: number,
+  context: BridgeCallContext,
+  kind: string,
+): void {
+  if (kind === "cancel") {
+    cancelUserAttention(windowId);
+    return;
+  }
+  cancelUserAttention(windowId);
+  const critical = kind === "critical";
   const notifId = ++attentionNotifId;
   const abilityInfo = context.abilityContext.abilityInfo;
   let appLabel = abilityInfo.label || abilityInfo.bundleName;
@@ -58,9 +97,15 @@ export function requestUserAttention(windowId: number, context: BridgeCallContex
   }
   const notification: notificationManager.NotificationRequest = {
     id: notifId,
+    slotType: critical
+      ? notificationManager.SlotType.SOCIAL_COMMUNICATION
+      : notificationManager.SlotType.CONTENT_INFORMATION,
     content: {
       notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-      normal: { title: appLabel, text: "请查看应用窗口" },
+      normal: {
+        title: appLabel,
+        text: critical ? "应用需要您的紧急处理" : "请查看应用窗口",
+      },
     },
   };
   const doPublish = async (retry: boolean): Promise<void> => {
@@ -69,12 +114,14 @@ export function requestUserAttention(windowId: number, context: BridgeCallContex
     }
     try {
       await notificationManager.publish(notification);
+      attentionNotifIds.set(windowId, notifId);
       hilog.info(
         DOMAIN,
         TAG,
-        "request-user-attention: published OK (id=%{public}d, window=%{public}d)",
+        "request-user-attention: published OK (id=%{public}d, window=%{public}d, kind=%{public}s)",
         notifId,
         windowId,
+        kind,
       );
     } catch (err) {
       const code = (err as BusinessError).code ?? -1;

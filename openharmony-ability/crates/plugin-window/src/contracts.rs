@@ -75,6 +75,18 @@ impl_bridge_napi_type!(WindowIdRequest, "ohos.window.WindowIdRequest");
 
 #[napi(object)]
 #[derive(Clone, Debug)]
+pub struct WindowUserAttentionRequest {
+    pub window_id: i64,
+    pub kind: String,
+}
+
+impl_bridge_napi_type!(
+    WindowUserAttentionRequest,
+    "ohos.window.UserAttentionRequest"
+);
+
+#[napi(object)]
+#[derive(Clone, Debug)]
 pub struct WindowDecorationsRequest {
     pub window_id: i64,
     pub decorations: bool,

@@ -351,6 +351,29 @@ where
     S: AsRef<str>,
     F: Fn(&str, WebviewProtocolRequest, bool, WebviewProtocolResponder) + Send + Sync + 'static,
 {
+    bind_custom_protocol_async_in_session_with(
+        session,
+        webview_id,
+        scheme,
+        callback,
+        install_and_record,
+    )
+}
+
+/// Testable seam for [`bind_custom_protocol_async_in_session`] with an injected
+/// native install step, so rollback on install failure can be exercised on host.
+pub(crate) fn bind_custom_protocol_async_in_session_with<S, F, I>(
+    session: &Arc<WebviewSessionState>,
+    webview_id: impl Into<String>,
+    scheme: S,
+    callback: F,
+    install: I,
+) -> Result<()>
+where
+    S: AsRef<str>,
+    F: Fn(&str, WebviewProtocolRequest, bool, WebviewProtocolResponder) + Send + Sync + 'static,
+    I: FnOnce(&Arc<WebviewSessionState>, &str, &str, &str) -> Result<()>,
+{
     let webview_id = webview_id.into();
     let scheme = scheme.as_ref().to_owned();
     validate_webview_id(&webview_id)?;
@@ -360,33 +383,121 @@ where
         scheme: scheme.clone(),
         callback: Arc::new(callback),
     };
-    let install_target = record_declaration_and_reserve(session, &webview_id, declaration)?;
+    let (install_target, previous) =
+        record_declaration_and_reserve(session, &webview_id, declaration)?;
 
     if let Some(native_tag) = install_target {
-        install_and_record(session, &webview_id, &native_tag, &scheme)?;
+        if let Err(error) = install(session, &webview_id, &native_tag, &scheme) {
+            match session.protocols.lock() {
+                Ok(mut state) => {
+                    restore_declaration_entry(
+                        &mut state.declarations,
+                        &webview_id,
+                        &scheme,
+                        previous,
+                    );
+                }
+                Err(_) => {
+                    openharmony_ability::warn!(
+                        "[webview] failed to lock protocol state to roll back declaration for '{scheme}'"
+                    );
+                }
+            }
+            return Err(error);
+        }
     }
     Ok(())
+}
+
+/// Inserts a declaration, returning the declaration it replaced (if any).
+pub(crate) fn record_declaration_entry<D>(
+    declarations: &mut BTreeMap<String, BTreeMap<String, D>>,
+    webview_id: &str,
+    scheme: &str,
+    declaration: D,
+) -> Option<D> {
+    declarations
+        .entry(webview_id.to_owned())
+        .or_default()
+        .insert(scheme.to_owned(), declaration)
+}
+
+/// Restores a declaration entry after a failed install: puts the previous
+/// declaration back when present, otherwise removes the newly inserted entry.
+pub(crate) fn restore_declaration_entry<D>(
+    declarations: &mut BTreeMap<String, BTreeMap<String, D>>,
+    webview_id: &str,
+    scheme: &str,
+    previous: Option<D>,
+) {
+    match previous {
+        Some(previous) => {
+            declarations
+                .entry(webview_id.to_owned())
+                .or_default()
+                .insert(scheme.to_owned(), previous);
+        }
+        None => {
+            remove_declaration_entry(declarations, webview_id, scheme);
+        }
+    }
+}
+
+/// Removes a single declaration entry, returning it when present.
+pub(crate) fn remove_declaration_entry<D>(
+    declarations: &mut BTreeMap<String, BTreeMap<String, D>>,
+    webview_id: &str,
+    scheme: &str,
+) -> Option<D> {
+    let removed = declarations
+        .get_mut(webview_id)
+        .and_then(|schemes| schemes.remove(scheme));
+    if declarations
+        .get(webview_id)
+        .is_some_and(|schemes| schemes.is_empty())
+    {
+        declarations.remove(webview_id);
+    }
+    removed
 }
 
 fn record_declaration_and_reserve(
     session: &WebviewSessionState,
     webview_id: &str,
     declaration: ProtocolDeclaration,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Option<ProtocolDeclaration>)> {
     let mut state = session
         .protocols
         .lock()
         .map_err(|_| Error::from_reason("Failed to lock WebView protocol state"))?;
     session.ensure_active()?;
     let scheme = declaration.scheme.clone();
-    state
-        .declarations
-        .entry(webview_id.to_owned())
-        .or_default()
-        .entry(scheme.clone())
-        .or_insert(declaration);
+    let previous =
+        record_declaration_entry(&mut state.declarations, webview_id, &scheme, declaration);
     let native_tag = state.attached_webviews.get(webview_id).cloned();
-    Ok(native_tag.filter(|native_tag| reserve_installation(&mut state, native_tag, &scheme)))
+    let install_target =
+        native_tag.filter(|native_tag| reserve_installation(&mut state, native_tag, &scheme));
+    Ok((install_target, previous))
+}
+
+/// Test seam: records a custom-scheme declaration without requiring process-wide
+/// engine registration or a native attachment.
+#[cfg(test)]
+pub(crate) fn stage_test_declaration(
+    session: &WebviewSessionState,
+    webview_id: &str,
+    scheme: &str,
+) -> Result<()> {
+    let declaration = ProtocolDeclaration {
+        scheme: scheme.to_owned(),
+        callback: Arc::new(|_, _, _, _| {}),
+    };
+    let mut state = session
+        .protocols
+        .lock()
+        .map_err(|_| Error::from_reason("Failed to lock WebView protocol state"))?;
+    record_declaration_entry(&mut state.declarations, webview_id, scheme, declaration);
+    Ok(())
 }
 
 /// Records https-scheme protocol assignments for `webview_id` without touching an
@@ -501,7 +612,11 @@ pub(crate) fn on_controller_attached(
     };
 
     if let Some(previous_tag) = retired_previous_tag {
-        clear_tag_scheme_handlers(&previous_tag);
+        if let Err(error) = clear_tag_scheme_handlers(&previous_tag) {
+            openharmony_ability::warn!(
+                "[webview] failed to clear retired scheme handlers: {error}"
+            );
+        }
     }
 
     for declaration in declarations {
@@ -533,7 +648,11 @@ pub(crate) fn on_controller_removed(
         had_installing || had_installed
     };
     if should_clear {
-        clear_tag_scheme_handlers(native_tag);
+        if let Err(error) = clear_tag_scheme_handlers(native_tag) {
+            openharmony_ability::warn!(
+                "[webview] failed to clear detached scheme handlers: {error}"
+            );
+        }
     }
     Ok(())
 }
@@ -547,10 +666,7 @@ pub(crate) fn clear_attached(session: &WebviewSessionState) -> Result<()> {
             .map_err(|_| Error::from_reason("Failed to clear WebView protocol controller state"))?;
         drain_handler_tags(&mut state)
     };
-    for tag in retired_tags {
-        clear_tag_scheme_handlers(&tag);
-    }
-    Ok(())
+    clear_tags(retired_tags)
 }
 
 /// Clears all per-session protocol handlers when the Ability session ends (`AbilityDestroyed`).
@@ -565,10 +681,31 @@ pub(crate) fn clear_all(session: &WebviewSessionState) -> Result<()> {
         state.https_intercepts.clear();
         tags
     };
-    for tag in retired_tags {
-        clear_tag_scheme_handlers(&tag);
+    clear_tags(retired_tags)
+}
+
+/// Clears every tag's scheme handlers, aggregating failures while still
+/// attempting the remaining tags.
+fn clear_tags(tags: impl IntoIterator<Item = String>) -> Result<()> {
+    clear_tags_with(tags, clear_tag_scheme_handlers)
+}
+
+fn clear_tags_with<F>(tags: impl IntoIterator<Item = String>, mut clear: F) -> Result<()>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    let mut first_error = None;
+    for tag in tags {
+        if let Err(error) = clear(&tag) {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn drain_handler_tags(state: &mut SessionProtocolState) -> BTreeSet<String> {
@@ -581,16 +718,46 @@ fn drain_handler_tags(state: &mut SessionProtocolState) -> BTreeSet<String> {
     retired
 }
 
-fn clear_tag_scheme_handlers(native_tag: &str) {
-    #[cfg(target_env = "ohos")]
-    {
-        let _ = Web::new(native_tag.to_owned()).clear_scheme_handlers();
-    }
-    #[cfg(not(target_env = "ohos"))]
-    let _ = native_tag;
+/// Clears all custom-scheme handlers attached to `native_tag`, surfacing
+/// platform errors instead of discarding them.
+fn clear_tag_scheme_handlers(native_tag: &str) -> Result<()> {
+    clear_tag_scheme_handlers_with(native_tag, |tag| {
+        #[cfg(target_env = "ohos")]
+        {
+            Web::new(tag.to_owned())
+                .clear_scheme_handlers()
+                .map_err(|error| {
+                    Error::from_reason(format!(
+                        "Failed to clear WebView scheme handlers for '{tag}': {error}"
+                    ))
+                })
+        }
+        #[cfg(not(target_env = "ohos"))]
+        {
+            let _ = tag;
+            Ok(())
+        }
+    })
+}
+
+/// Testable seam for [`clear_tag_scheme_handlers`] with an injected clear fn.
+pub(crate) fn clear_tag_scheme_handlers_with<F>(native_tag: &str, clear: F) -> Result<()>
+where
+    F: FnOnce(&str) -> Result<()>,
+{
+    clear(native_tag)
 }
 
 /// Drops per-WebView protocol handler declarations and https-scheme assignments for `webview_id`.
+#[cfg(test)]
+pub(crate) fn https_intercept_recorded(session: &WebviewSessionState, webview_id: &str) -> bool {
+    session
+        .protocols
+        .lock()
+        .map(|state| state.https_intercepts.contains_key(webview_id))
+        .unwrap_or(false)
+}
+
 pub(crate) fn remove_declarations(
     session: &WebviewSessionState,
     webview_id: &str,
@@ -682,7 +849,11 @@ fn finish_installation(
         }
     };
     if stale_installed {
-        clear_tag_scheme_handlers(native_tag);
+        if let Err(error) = clear_tag_scheme_handlers(native_tag) {
+            openharmony_ability::warn!(
+                "[webview] failed to clear stale scheme handlers for tag '{native_tag}': {error}"
+            );
+        }
     }
     Ok(())
 }
@@ -877,37 +1048,66 @@ fn handle_request_stop(request: ohos_web_binding::ResourceRequest) {
 fn deliver_response(handle: &ohos_web_binding::ResourceHandle, response: NativeResponse) {
     let (parts, body) = response.into_parts();
     let response = ArkWebResponse::new();
-    let mut content_type: Option<String> = None;
-    for (name, value) in &parts.headers {
-        let value = value.to_str().unwrap_or_default();
-        if name == http::header::CONTENT_TYPE {
-            content_type = Some(value.to_owned());
-        }
-        response.set_header(name.as_str(), value, true);
+    let (headers, content_type) = response_headers_checked(&parts.headers);
+    for (name, value) in &headers {
+        response.set_header(name.as_str(), value.as_str(), true);
     }
     response.set_status(parts.status.as_u16() as _);
-    if let Some(content_type) = content_type {
-        let mut parts = content_type.split(';');
-        let mime = parts.next().unwrap_or_default().trim();
-        if !mime.is_empty() {
-            response.set_mime_type(mime);
+    let content_type = content_type.unwrap_or_else(|| "application/octet-stream".to_owned());
+    let mut parts = content_type.split(';');
+    let mime = parts.next().unwrap_or_default().trim();
+    response.set_mime_type(if mime.is_empty() {
+        "application/octet-stream"
+    } else {
+        mime
+    });
+    for param in parts {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            continue;
         }
-        for param in parts {
-            let Some((name, value)) = param.split_once('=') else {
-                continue;
-            };
-            if !name.trim().eq_ignore_ascii_case("charset") {
-                continue;
-            }
-            let charset = value.trim().trim_matches('"');
-            if !charset.is_empty() {
-                response.set_charset(charset);
-            }
+        let charset = value.trim().trim_matches('"');
+        if !charset.is_empty() {
+            response.set_charset(charset);
         }
     }
     handle.receive_response(response);
     handle.receive_data(body.as_ref());
     handle.finish();
+}
+
+/// Converts raw header bytes to UTF-8, returning `None` for invalid values so
+/// callers can skip the header and warn.
+pub(crate) fn header_value_str(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok()
+}
+
+/// Validates response headers before delivery.
+///
+/// Returns the valid `(name, value)` pairs in iteration order and the valid
+/// `content-type` header value (if any). Non-UTF-8 header values are skipped
+/// with a warning instead of being forwarded as empty strings.
+pub(crate) fn response_headers_checked(
+    headers: &http::HeaderMap,
+) -> (Vec<(String, String)>, Option<String>) {
+    let mut pairs = Vec::new();
+    let mut content_type = None;
+    for (name, value) in headers {
+        let Some(value_str) = header_value_str(value.as_bytes()) else {
+            openharmony_ability::warn!(
+                "[webview] skipping non-UTF-8 response header '{}'",
+                name.as_str()
+            );
+            continue;
+        };
+        pairs.push((name.as_str().to_owned(), value_str.to_owned()));
+        if name == http::header::CONTENT_TYPE {
+            content_type = Some(value_str.to_owned());
+        }
+    }
+    (pairs, content_type)
 }
 
 fn respond_with_shared_handle(shared: &SharedResourceHandle, response: NativeResponse) {
@@ -982,6 +1182,30 @@ fn install_https_and_record(
     }
 }
 
+/// Builds a [`WebviewHttpsInterceptRequest`] from the extracted request parts.
+///
+/// Pure helper so host tests can assert the `body` field wiring without an
+/// ArkWeb `ResourceRequest`.
+pub(crate) fn https_request_parts(
+    id: String,
+    native_tag: String,
+    url: String,
+    method: Option<String>,
+    header_names: Option<Vec<String>>,
+    header_values: Option<Vec<String>>,
+    body: Option<Vec<u8>>,
+) -> WebviewHttpsInterceptRequest {
+    WebviewHttpsInterceptRequest {
+        id,
+        native_tag,
+        url,
+        method,
+        header_names,
+        header_values,
+        body,
+    }
+}
+
 fn install_https_declaration(
     session: &Arc<WebviewSessionState>,
     native_tag: &str,
@@ -1017,26 +1241,64 @@ fn install_https_declaration(
             return false;
         }
         let method = request.method();
+        let method = (!method.is_empty()).then_some(method);
         let (header_names, header_values) = request_header_arrays(request.headers());
-        let decision = match callbacks::https_intercept_decision(
-            &session,
-            WebviewHttpsInterceptRequest {
-                id: webview_id.clone(),
-                native_tag: native_tag_owned.clone(),
-                url,
-                method: (!method.is_empty()).then_some(method),
-                header_names,
-                header_values,
-            },
-        ) {
-            Ok(decision) if decision.handled => decision,
-            _ => return false,
-        };
+        let body_stream = request.http_body_stream();
+
         let shared = new_shared_resource_handle(request_handle);
         if !attach_request_handle(&request, &shared) {
             return false;
         }
-        responder_for(shared).respond(https_intercept_response(decision));
+
+        if let Some(body_stream) = body_stream {
+            drop(session);
+            let weak_session = Weak::clone(&weak_session);
+            let webview_id = webview_id.clone();
+            let native_tag = native_tag_owned.clone();
+            body_stream.read_to_end(move |body| {
+                let Some(session) = weak_session.upgrade() else {
+                    abort_shared_resource_handle(&shared);
+                    return;
+                };
+                let body = match body {
+                    Ok(body) => Some(body),
+                    Err(_) => {
+                        responder_for(shared).respond(invalid_request_response());
+                        return;
+                    }
+                };
+                let request = https_request_parts(
+                    webview_id.clone(),
+                    native_tag.clone(),
+                    url.clone(),
+                    method.clone(),
+                    header_names.clone(),
+                    header_values.clone(),
+                    body,
+                );
+                match callbacks::https_intercept_decision(&session, request) {
+                    Ok(decision) if decision.handled => {
+                        responder_for(shared).respond(https_intercept_response(decision));
+                    }
+                    _ => responder_for(shared).respond(not_found_response()),
+                }
+            });
+        } else {
+            let request = https_request_parts(
+                webview_id.clone(),
+                native_tag_owned.clone(),
+                url,
+                method,
+                header_names,
+                header_values,
+                None,
+            );
+            let decision = match callbacks::https_intercept_decision(&session, request) {
+                Ok(decision) if decision.handled => decision,
+                _ => return false,
+            };
+            responder_for(shared).respond(https_intercept_response(decision));
+        }
         true
     });
     handler.on_request_stop(handle_request_stop);
@@ -1077,9 +1339,23 @@ fn https_protocol_for_url(url: &str) -> Option<&str> {
     if host_port.starts_with('[') {
         return None;
     }
-    let host = host_port.split(':').next().unwrap_or(host_port);
-    host.strip_suffix(".localhost")
-        .filter(|protocol| !protocol.is_empty())
+    let host = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty()
+                || !port.bytes().all(|byte| byte.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return None;
+            }
+            host
+        }
+        None => host_port,
+    };
+    let label = host.strip_suffix(".localhost")?;
+    if label.is_empty() || label.contains('.') {
+        return None;
+    }
+    Some(label)
 }
 
 fn https_intercept_response(response: WebviewHttpsInterceptResponse) -> WebviewProtocolResponse {
@@ -1208,6 +1484,33 @@ mod tests {
     }
 
     #[test]
+    fn https_intercept_request_includes_body() {
+        let request = https_request_parts(
+            "webview".to_owned(),
+            "tag".to_owned(),
+            "https://asset.localhost/api".to_owned(),
+            Some("POST".to_owned()),
+            Some(vec!["content-type".to_owned()]),
+            Some(vec!["application/json".to_owned()]),
+            Some(vec![1, 2, 3]),
+        );
+        assert_eq!(request.body, Some(vec![1, 2, 3]));
+        assert_eq!(request.method.as_deref(), Some("POST"));
+        assert_eq!(request.url, "https://asset.localhost/api");
+
+        let without_body = https_request_parts(
+            "webview".to_owned(),
+            "tag".to_owned(),
+            "https://asset.localhost/api".to_owned(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(without_body.body, None);
+    }
+
+    #[test]
     fn https_intercept_response_writes_captured_headers_and_content_type() {
         let converted = https_intercept_response(WebviewHttpsInterceptResponse {
             handled: true,
@@ -1280,6 +1583,123 @@ mod tests {
         assert_eq!(https_protocol_for_url("http://asset.localhost/"), None);
         assert_eq!(https_protocol_for_url("https://[::1]:8443/"), None);
         assert_eq!(https_protocol_for_url("not a url"), None);
+    }
+
+    #[test]
+    fn https_protocol_for_url_handles_userinfo_and_ipv6() {
+        assert_eq!(
+            https_protocol_for_url("https://user:pass@asset.localhost:8443/x"),
+            Some("asset")
+        );
+        assert_eq!(
+            https_protocol_for_url("https://user@asset.localhost/x"),
+            Some("asset")
+        );
+        assert_eq!(https_protocol_for_url("https://[::1]:8443/x"), None);
+        assert_eq!(https_protocol_for_url("https://[2001:db8::1]/x"), None);
+        assert_eq!(
+            https_protocol_for_url("https://asset.localhost?q=1"),
+            Some("asset")
+        );
+        assert_eq!(
+            https_protocol_for_url("https://asset.localhost#frag"),
+            Some("asset")
+        );
+    }
+
+    #[test]
+    fn https_protocol_for_url_rejects_bad_port_and_nested_labels() {
+        assert_eq!(
+            https_protocol_for_url("https://asset.localhost:abc/x"),
+            None
+        );
+        assert_eq!(https_protocol_for_url("https://asset.localhost:/x"), None);
+        assert_eq!(
+            https_protocol_for_url("https://asset.localhost:99999/x"),
+            None
+        );
+        assert_eq!(https_protocol_for_url("https://asset.localhost:-1/x"), None);
+        assert_eq!(https_protocol_for_url("https://a.b.localhost/x"), None);
+        assert_eq!(https_protocol_for_url("https://asset.LOCALHOST/x"), None);
+        assert_eq!(https_protocol_for_url("https://.localhost/x"), None);
+        assert_eq!(https_protocol_for_url("https://.localhost:8443/x"), None);
+    }
+
+    #[test]
+    fn record_declaration_overwrites_previous() {
+        let mut declarations: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        assert_eq!(
+            record_declaration_entry(&mut declarations, "w1", "app", 1),
+            None
+        );
+        assert_eq!(
+            record_declaration_entry(&mut declarations, "w1", "app", 2),
+            Some(1)
+        );
+        assert_eq!(declarations["w1"]["app"], 2);
+    }
+
+    #[test]
+    fn install_failure_restores_previous_declaration() {
+        let mut declarations: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        let previous = record_declaration_entry(&mut declarations, "w1", "app", 1);
+        let replaced = record_declaration_entry(&mut declarations, "w1", "app", 2);
+        assert_eq!(replaced, Some(1));
+        // Simulate the install failure rollback path.
+        restore_declaration_entry(&mut declarations, "w1", "app", replaced);
+        assert_eq!(declarations["w1"]["app"], 1);
+        assert_eq!(previous, None);
+    }
+
+    #[test]
+    fn restore_declaration_removes_new_entry() {
+        let mut declarations: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        assert_eq!(
+            record_declaration_entry(&mut declarations, "w1", "app", 1),
+            None
+        );
+        restore_declaration_entry(&mut declarations, "w1", "app", None);
+        assert!(declarations.is_empty());
+        assert!(!declarations.contains_key("w1"));
+    }
+
+    #[test]
+    fn clear_tag_scheme_handlers_propagates_failure() {
+        let result =
+            clear_tag_scheme_handlers_with("tag", |_| Err(Error::from_reason("clear failed")));
+        assert!(result.is_err());
+        let ok = clear_tag_scheme_handlers_with("tag", |_| Ok(()));
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn deliver_response_skips_non_utf8_header() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HeaderName::from_static("x-ok"),
+            http::HeaderValue::from_static("yes"),
+        );
+        headers.insert(
+            http::header::HeaderName::from_static("x-bad"),
+            http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        let (pairs, content_type) = response_headers_checked(&headers);
+        assert!(pairs.contains(&("x-ok".to_owned(), "yes".to_owned())));
+        assert!(!pairs.iter().any(|(name, _)| name == "x-bad"));
+        assert_eq!(content_type.as_deref(), Some("text/plain; charset=utf-8"));
+
+        let mut bad_ct = http::HeaderMap::new();
+        bad_ct.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let (pairs, content_type) = response_headers_checked(&bad_ct);
+        assert!(pairs.is_empty());
+        assert_eq!(content_type, None);
     }
 
     #[test]
@@ -1539,7 +1959,9 @@ mod tests {
         };
 
         assert_eq!(
-            record_declaration_and_reserve(&session, WEBVIEW, make_decl()).unwrap(),
+            record_declaration_and_reserve(&session, WEBVIEW, make_decl())
+                .unwrap()
+                .0,
             Some(TAG.to_owned())
         );
         assert!(session
@@ -1558,15 +1980,142 @@ mod tests {
         }
 
         assert_eq!(
-            record_declaration_and_reserve(&session, WEBVIEW, make_decl()).unwrap(),
+            record_declaration_and_reserve(&session, WEBVIEW, make_decl())
+                .unwrap()
+                .0,
             Some(TAG.to_owned())
         );
 
         finish_installation(&session, WEBVIEW, TAG, SCHEME, true).unwrap();
         assert_eq!(
-            record_declaration_and_reserve(&session, WEBVIEW, make_decl()).unwrap(),
+            record_declaration_and_reserve(&session, WEBVIEW, make_decl())
+                .unwrap()
+                .0,
             None
         );
+    }
+
+    #[test]
+    fn clear_tags_aggregates_first_failure_and_continues() {
+        let mut cleared = Vec::new();
+        let result = clear_tags_with(["tag-1".to_owned(), "tag-2".to_owned()], |tag| {
+            cleared.push(tag.to_owned());
+            if tag == "tag-1" {
+                Err(Error::from_reason("first failure"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(cleared, vec!["tag-1".to_owned(), "tag-2".to_owned()]);
+        assert!(result.is_err());
+        assert!(clear_tags(Vec::<String>::new()).is_ok());
+        assert!(clear_tags_with(["tag".to_owned()], |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn clear_attached_and_clear_all_drain_controller_state() {
+        let session = WebviewSessionState::default();
+        {
+            let mut state = session.protocols.lock().unwrap();
+            state
+                .attached_webviews
+                .insert("w1".to_owned(), "tag-1".to_owned());
+            state
+                .installed_schemes
+                .entry("tag-1".to_owned())
+                .or_default()
+                .insert("app".to_owned());
+            state
+                .installing_schemes
+                .entry("tag-1".to_owned())
+                .or_default()
+                .insert("https".to_owned());
+        }
+        clear_attached(&session).unwrap();
+        {
+            let state = session.protocols.lock().unwrap();
+            assert!(state.attached_webviews.is_empty());
+            assert!(state.installed_schemes.is_empty());
+            assert!(state.installing_schemes.is_empty());
+        }
+
+        stage_test_declaration(&session, "w2", "app").unwrap();
+        {
+            let mut state = session.protocols.lock().unwrap();
+            state
+                .attached_webviews
+                .insert("w2".to_owned(), "tag-2".to_owned());
+            state
+                .installed_schemes
+                .entry("tag-2".to_owned())
+                .or_default()
+                .insert("app".to_owned());
+            state
+                .https_intercepts
+                .entry("w2".to_owned())
+                .or_default()
+                .insert("asset".to_owned());
+        }
+        clear_all(&session).unwrap();
+        let state = session.protocols.lock().unwrap();
+        assert!(state.attached_webviews.is_empty());
+        assert!(state.installed_schemes.is_empty());
+        assert!(state.installing_schemes.is_empty());
+        assert!(state.declarations.is_empty());
+        assert!(state.https_intercepts.is_empty());
+    }
+
+    #[test]
+    fn custom_protocol_install_failure_rolls_back_declaration() {
+        {
+            let mut state = ENGINE_SCHEMES.lock().unwrap();
+            state.schemes.insert("rollback".to_owned(), 0);
+        }
+        let session = Arc::new(WebviewSessionState::default());
+        {
+            let mut state = session.protocols.lock().unwrap();
+            state
+                .attached_webviews
+                .insert("rollback-webview".to_owned(), "rollback-tag".to_owned());
+        }
+
+        let result = bind_custom_protocol_async_in_session_with(
+            &session,
+            "rollback-webview",
+            "rollback",
+            |_, _, _, _| {},
+            |session, webview_id, native_tag, scheme| {
+                finish_installation(session, webview_id, native_tag, scheme, false)?;
+                Err(Error::from_reason("injected native install failure"))
+            },
+        );
+        assert!(result.is_err());
+        let state = session.protocols.lock().unwrap();
+        assert!(!state.declarations.contains_key("rollback-webview"));
+        assert!(!state.installing_schemes.contains_key("rollback-tag"));
+        assert!(!state.installed_schemes.contains_key("rollback-tag"));
+        assert_eq!(
+            state
+                .attached_webviews
+                .get("rollback-webview")
+                .map(String::as_str),
+            Some("rollback-tag")
+        );
+        drop(state);
+
+        // The public wrapper path without an attached controller queues the declaration.
+        bind_custom_protocol_async_in_session(
+            &session,
+            "queued-webview",
+            "rollback",
+            |_, _, _, _| {},
+        )
+        .unwrap();
+        let state = session.protocols.lock().unwrap();
+        assert!(state
+            .declarations
+            .get("queued-webview")
+            .is_some_and(|schemes| schemes.contains_key("rollback")));
     }
 
     #[test]

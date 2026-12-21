@@ -39,10 +39,11 @@ use crate::GesturePhase;
 #[cfg(feature = "keyboard")]
 use crate::KeyboardEventData;
 use crate::{
-    app::{emit_queued_event, QueuedEvent},
+    app::{emit_queued_event, resolve_resize_window_id, QueuedEvent},
     input::ArkUiMouseMeta,
     ArkUiInputEvent, AxisEventData, Event, InputEvent, KeyboardInputDelivery, MouseInputData,
-    OpenHarmonyApp, PointerInputData, Rect, Size, TouchInputData, XComponentInputEvent,
+    OpenHarmonyApp, PointerInputData, Rect, ResizeSource, Size, TouchInputData,
+    XComponentInputEvent,
 };
 
 const PAN_GESTURE_DISTANCE: f64 = 8.0;
@@ -581,12 +582,17 @@ pub fn render_for_window(
                 height: size.height as _,
             },
         ) {
-            on_surface_changed_app.emit_event(Event::WindowResize {
+            let resolved_window_id = resolve_resize_window_id(
                 window_id,
+                on_surface_changed_app.render_window_id(&on_surface_changed_owner),
+            );
+            on_surface_changed_app.emit_event(Event::WindowResize {
+                window_id: resolved_window_id,
                 size: Size {
                     width: size.width as _,
                     height: size.height as _,
                 },
+                source: ResizeSource::Surface,
             });
         }
         Ok(())

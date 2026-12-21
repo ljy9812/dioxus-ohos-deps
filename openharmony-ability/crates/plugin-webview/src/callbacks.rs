@@ -1002,6 +1002,10 @@ mod tests {
                 target_url: "https://popup.example".into(),
                 is_alert: false,
                 is_user_trigger: true,
+                width: None,
+                height: None,
+                x: None,
+                y: None,
             },
         )
         .unwrap();
@@ -1023,5 +1027,14 @@ mod tests {
         };
         dispatch_key_event(&session, key).unwrap();
         assert_eq!(key_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn new_window_request_geometry_defaults_to_none() {
+        let request = WebviewNewWindowRequest::default();
+        assert!(request.width.is_none());
+        assert!(request.height.is_none());
+        assert!(request.x.is_none());
+        assert!(request.y.is_none());
     }
 }

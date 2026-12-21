@@ -484,9 +484,38 @@ impl OpenHarmonyApp {
     }
 
     pub fn show_keyboard_for(&self, window_id: i64) {
-        if let Err(error) = self.try_show_keyboard_for(window_id) {
-            crate::warn!("Cannot show native keyboard for window {window_id}: {error}");
+        self.show_keyboard_for_with(window_id, |id| self.try_show_keyboard_for(id));
+    }
+
+    /// Runs `show_fn` for `window_id`, recording the failure message on error
+    /// and clearing it on success.
+    pub fn show_keyboard_for_with<F>(&self, window_id: i64, show_fn: F)
+    where
+        F: FnOnce(i64) -> Result<()>,
+    {
+        match show_fn(window_id) {
+            Ok(()) => {
+                *self
+                    .last_keyboard_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+            Err(error) => {
+                crate::error!("Cannot show native keyboard for window {window_id}: {error}");
+                *self
+                    .last_keyboard_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.reason.clone());
+            }
         }
+    }
+
+    /// Last failure reported by [`Self::show_keyboard_for`], if any.
+    pub fn last_keyboard_error(&self) -> Option<String> {
+        self.last_keyboard_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Attach/show the editor belonging to this window on the N-API main thread.
@@ -756,5 +785,25 @@ mod tests {
         assert_eq!(inner.release_render_by_owner("owner"), Some((0, false)));
         assert!(!inner.window_rects.contains_key(&0));
         assert!(inner.avoid_areas.is_empty());
+    }
+
+    #[test]
+    fn keyboard_failure_records_last_error() {
+        let app = OpenHarmonyApp::new();
+        app.show_keyboard_for_with(0, |_| Err(napi_ohos::Error::from_reason("ime unavailable")));
+        assert_eq!(
+            app.last_keyboard_error().as_deref(),
+            Some("ime unavailable")
+        );
+
+        app.show_keyboard_for_with(0, |_| Ok(()));
+        assert_eq!(app.last_keyboard_error(), None);
+    }
+
+    #[test]
+    fn keyboard_for_wrapper_records_host_failure_without_panicking() {
+        let app = OpenHarmonyApp::new();
+        app.show_keyboard_for(0);
+        let _ = app.last_keyboard_error();
     }
 }

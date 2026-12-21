@@ -321,6 +321,45 @@ fn extract_code(reason: &str) -> Option<i32> {
 
 type StateChangeHandler = Arc<dyn Fn(bool) + Send + Sync + 'static>;
 
+/// Issues an unsubscribe call after taking the registered handler out of `slot`.
+/// When the call fails or is rejected, the previous handler is restored unless a
+/// newer subscription has already claimed the slot.
+async fn unsubscribe_with<F, Fut>(
+    slot: &RwLock<Option<StateChangeHandler>>,
+    call_fn: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<AccessibilityUnsubscribeResponse>>,
+{
+    let previous = {
+        let mut guard = slot
+            .write()
+            .map_err(|_| Error::from_reason("accessibility state-change lock poisoned"))?;
+        guard.take()
+    };
+    match call_fn().await {
+        Ok(response) if response.accepted => Ok(()),
+        result => {
+            let error = match result {
+                Ok(_) => {
+                    Error::from_reason("Accessibility plugin rejected unsubscribe-state-change")
+                }
+                Err(error) => Error::from(AccessibilityError::from_reason(&error.reason)),
+            };
+            if let Some(previous) = previous {
+                let mut guard = slot
+                    .write()
+                    .map_err(|_| Error::from_reason("accessibility state-change lock poisoned"))?;
+                if guard.is_none() {
+                    *guard = Some(previous);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 // ── client ───────────────────────────────────────────────────────────────────────
 
 /// Worker-safe facade for accessibility state queries.
@@ -460,28 +499,14 @@ impl AccessibilityClient {
     /// Unsubscribes from screen-reader state changes and drops the handler.
     pub async fn unsubscribe_state_change(&self) -> Result<()> {
         let plugin = self.plugin()?;
-        let removed = {
-            let mut slot = plugin
-                .state_change_handler
-                .write()
-                .map_err(|_| Error::from_reason("accessibility state-change lock poisoned"))?;
-            slot.take()
-        };
-        drop(removed);
-        let response = self
-            .call::<AccessibilityUnsubscribeRequest, AccessibilityUnsubscribeResponse>(
+        unsubscribe_with(&plugin.state_change_handler, || async {
+            self.call::<AccessibilityUnsubscribeRequest, AccessibilityUnsubscribeResponse>(
                 "unsubscribe-state-change",
                 AccessibilityUnsubscribeRequest {},
             )
             .await
-            .map_err(|e| Error::from(AccessibilityError::from_reason(&e.reason)))?;
-        if response.accepted {
-            Ok(())
-        } else {
-            Err(Error::from_reason(
-                "Accessibility plugin rejected unsubscribe-state-change",
-            ))
-        }
+        })
+        .await
     }
 }
 
@@ -599,5 +624,50 @@ mod tests {
         assert_eq!(extract_code("no code here"), None);
         assert_eq!(extract_code("failed: code=-1 msg=x"), Some(-1));
         assert_eq!(extract_code("code=201"), Some(201));
+    }
+
+    fn block_on_ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("test future unexpectedly pending"),
+        }
+    }
+
+    #[test]
+    fn failed_unsubscribe_restores_previous_handler() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slot = RwLock::new(None);
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        let handler: StateChangeHandler = Arc::new(move |_| {
+            flag.store(true, Ordering::Relaxed);
+        });
+        *slot.write().unwrap() = Some(handler);
+
+        let result = block_on_ready(unsubscribe_with(&slot, || async {
+            Err(Error::from_reason("bridge unavailable"))
+        }));
+        assert!(result.is_err());
+        let restored = slot
+            .read()
+            .unwrap()
+            .clone()
+            .expect("handler restored after failed call");
+        restored(true);
+        assert!(fired.load(Ordering::Relaxed));
+
+        let result = block_on_ready(unsubscribe_with(&slot, || async {
+            Ok(AccessibilityUnsubscribeResponse { accepted: false })
+        }));
+        assert!(result.is_err());
+        assert!(slot.read().unwrap().is_some());
+
+        let result = block_on_ready(unsubscribe_with(&slot, || async {
+            Ok(AccessibilityUnsubscribeResponse { accepted: true })
+        }));
+        assert!(result.is_ok());
+        assert!(slot.read().unwrap().is_none());
     }
 }

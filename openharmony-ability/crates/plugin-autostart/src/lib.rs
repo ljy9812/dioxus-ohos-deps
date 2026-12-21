@@ -5,8 +5,11 @@
 //! queries and `context.startAbility(want)` to navigate to the system "App Startup Management"
 //! settings page for enable/disable.
 //!
-//! Version guard: `is_enabled` requires API 21+; on lower API levels it returns `Ok(false)`.
+//! Version guard: `is_enabled` requires API 21+; on lower API levels it returns an
+//! `Err` explaining the API requirement (never a silent `Ok(false)`).
 //! `enable` / `disable` have no version guard — `startAbility` is available from API 12+.
+//! Platform limitation: `enable` / `disable` both enter the system "App Startup Management"
+//! settings page; OHOS exposes no in-page programmatic toggle.
 
 use napi_derive_ohos::napi;
 use napi_ohos::{Error, Result};
@@ -16,7 +19,17 @@ use openharmony_ability::{
 };
 
 /// Minimum API level for `autoStartupManager.getAutoStartupStatusForSelf()`.
-const MIN_AUTOSTART_API_VERSION: i32 = 21;
+const MIN_AUTOSTART_API_VERSION: u32 = 21;
+
+/// Rejects autostart queries on devices below API 21.
+pub(crate) fn ensure_autostart_supported(api: u32) -> Result<()> {
+    if api < MIN_AUTOSTART_API_VERSION {
+        return Err(Error::from_reason(format!(
+            "autostart status requires API {MIN_AUTOSTART_API_VERSION} (device API level is {api})"
+        )));
+    }
+    Ok(())
+}
 
 // ── Bridge plugin declaration ─────────────────────────────────────────────────
 
@@ -151,12 +164,10 @@ impl AutostartClient {
     /// Queries whether autostart is enabled for this application.
     ///
     /// Requires API 21+ (`autoStartupManager.getAutoStartupStatusForSelf()`).
-    /// On lower API levels, returns `Ok(false)` as a forced fallback.
-    /// On devices that do not support `autoStartupManager` (error 801), also returns `Ok(false)`.
+    /// On lower API levels, returns an `Err` naming the API 21 requirement.
+    /// On devices that do not support `autoStartupManager` (error 801), returns `Ok(false)`.
     pub async fn is_enabled(&self) -> Result<bool> {
-        if version::sdk_api_version() < MIN_AUTOSTART_API_VERSION {
-            return Ok(false);
-        }
+        ensure_autostart_supported(u32::try_from(version::sdk_api_version()).unwrap_or(0))?;
         let response = self
             .call::<AutostartIsEnabledRequest, AutostartIsEnabledResponse>(
                 "is-enabled",
@@ -224,5 +235,19 @@ mod tests {
     fn acknowledgement_ensure_accepts_true() {
         let ack = AutostartAcknowledgement { accepted: true };
         assert!(ack.ensure().is_ok());
+    }
+
+    #[test]
+    fn autostart_below_api21_is_unsupported() {
+        for api in [0, 20] {
+            let error = ensure_autostart_supported(api).unwrap_err();
+            assert!(error.to_string().contains("API 21"), "{error}");
+        }
+    }
+
+    #[test]
+    fn autostart_api21_is_supported() {
+        assert!(ensure_autostart_supported(21).is_ok());
+        assert!(ensure_autostart_supported(22).is_ok());
     }
 }

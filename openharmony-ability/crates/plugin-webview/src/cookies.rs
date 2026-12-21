@@ -59,11 +59,28 @@ pub(crate) fn clear_all_cookies_native(incognito: bool) -> Result<()> {
         .map_err(|error| Error::from_reason(format!("clearAllCookiesSync failed: {error}")))
 }
 
+/// Fetches cookies for `url` through an injected fetch seam.
+///
+/// `include_http_only` is always requested as `true` so native callers observe
+/// HttpOnly cookies as well. The seam lets host tests capture the forwarded
+/// `(url, incognito, include_http_only)` triple without touching ArkWeb.
+pub(crate) fn fetch_cookies_for_url_with<F>(url: &str, incognito: bool, fetch: F) -> Result<String>
+where
+    F: FnOnce(&str, bool, bool) -> Result<String>,
+{
+    validate_cookie_url(url)?;
+    fetch(url, incognito, true)
+}
+
 /// Fetches cookies for `url` synchronously through the native ArkWeb `CookieManager`
 /// (`WebCookieManager.fetchCookieSync`). Must run on the UI thread after engine initialization.
 pub fn fetch_cookies_sync(url: &str, incognito: bool, include_http_only: bool) -> Result<String> {
     validate_cookie_url(url)?;
-    fetch_cookies_native(url, incognito, include_http_only)
+    if include_http_only {
+        fetch_cookies_for_url_with(url, incognito, fetch_cookies_native)
+    } else {
+        fetch_cookies_native(url, incognito, include_http_only)
+    }
 }
 
 /// Client for the process-default (or incognito) ArkWeb cookie & storage store.
@@ -204,5 +221,38 @@ mod tests {
         assert!(validate_cookie_url("https://example.com/\0").is_err());
         assert!(validate_cookie_url("https://example.com/\n").is_err());
         assert!(validate_cookie_url("https://example.com/").is_ok());
+    }
+
+    #[test]
+    fn fetch_cookies_for_url_requests_http_only() {
+        let mut captured = None;
+        let result = fetch_cookies_for_url_with(
+            "https://example.com/path",
+            false,
+            |url, incognito, include_http_only| {
+                captured = Some((url.to_owned(), incognito, include_http_only));
+                Ok("k=v".to_owned())
+            },
+        );
+        assert_eq!(result.unwrap(), "k=v");
+        assert_eq!(
+            captured,
+            Some(("https://example.com/path".to_owned(), false, true))
+        );
+    }
+
+    #[test]
+    fn fetch_cookies_for_url_forwards_incognito() {
+        let captured = std::cell::Cell::new(false);
+        let result = fetch_cookies_for_url_with(
+            "https://example.com/",
+            true,
+            |_url, incognito, _include_http_only| {
+                captured.set(incognito);
+                Ok(String::new())
+            },
+        );
+        assert_eq!(result.unwrap(), "");
+        assert!(captured.get());
     }
 }

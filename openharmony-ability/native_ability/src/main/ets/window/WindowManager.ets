@@ -662,6 +662,58 @@ export class WindowManager {
     BridgeHostRegistry.refreshComponentWindowRect(entry.window, snapshot, isCurrent);
   }
 
+  notifyWindowRectLayout(windowId: number): void {
+    const wid = Number(windowId);
+    if (!Number.isSafeInteger(wid) || wid < 0) {
+      return;
+    }
+    if (wid > 0) {
+      const entry = this.windows.get(wid);
+      if (entry !== undefined) {
+        this.notifyFloatTitleBarLayout(wid);
+        return;
+      }
+    }
+    const win = this.stages.getMainWindow(wid);
+    if (win === undefined) {
+      return;
+    }
+    const hasManagerListeners = this.events.rectChange.size > 0;
+    const hasBoundComponent = BridgeHostRegistry.hasComponentBoundToWindow(win);
+    if (!hasManagerListeners && !hasBoundComponent) {
+      return;
+    }
+    const snapshot = readWindowRectSnapshot(win);
+    if (snapshot === undefined) {
+      return;
+    }
+    const isCurrent = (): boolean => this.stages.getMainWindow(wid) === win;
+    if (hasManagerListeners) {
+      const event: WindowRectEventWrap = {
+        windowId: wid,
+        reason: undefinedRectChangeReason(),
+        rect: cloneRect(snapshot.rect),
+        drawable: snapshot.drawable !== undefined ? cloneRect(snapshot.drawable) : undefined,
+        isCurrent,
+      };
+      for (const cb of Array.from(this.events.rectChange)) {
+        if (!this.events.rectChange.has(cb)) {
+          continue;
+        }
+        if (!isCurrent()) {
+          return;
+        }
+        try {
+          cb(event);
+        } catch {}
+      }
+    }
+    if (!hasBoundComponent || !isCurrent()) {
+      return;
+    }
+    BridgeHostRegistry.refreshComponentWindowRect(win, snapshot, isCurrent);
+  }
+
   onSystemWindowRecover(win: window.Window): boolean {
     if (!this.modeResolver.onSystemWindowRecover(win)) {
       return false;
@@ -1482,6 +1534,9 @@ export class WindowManager {
       }
     }
     applySystemWindowDecorations(win, decorations, false);
+    if (managedId !== undefined) {
+      this.notifyWindowRectLayout(managedId);
+    }
   }
 
   // ─── Event Callback Subscribers (delegated to WindowEventHub) ───

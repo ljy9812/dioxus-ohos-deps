@@ -6,6 +6,7 @@ import webview from "@ohos.web.webview";
 import { RectShape } from "@ohos.arkui.shape";
 import { hilog } from "@kit.PerformanceAnalysisKit";
 import { deviceInfo } from "@kit.BasicServicesKit";
+import { WindowManager } from "@ohos-rs/ability";
 import { unifiedDataChannel, uniformTypeDescriptor, uniformDataStruct } from "@kit.ArkData";
 import { NativeWebviewData } from "./NativeEmbedding";
 import { WebviewAsyncEvaluator } from "./WebviewAsyncEval";
@@ -565,6 +566,9 @@ function handleWebviewAreaChange(data: ManagedWebview, oldArea: Area, newArea: A
   if (data.resizeDebounceTimer) {
     clearTimeout(data.resizeDebounceTimer);
   }
+  try {
+    WindowManager.getInstance().notifyWindowRectLayout(data.windowId ?? 0);
+  } catch {}
   data.resizeDebounceTimer = setTimeout(() => {
     data.resizeDebounceTimer = 0;
     try {

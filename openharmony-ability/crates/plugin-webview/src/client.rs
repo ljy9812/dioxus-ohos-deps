@@ -93,7 +93,7 @@ impl WebviewClient {
     pub async fn create_native(
         &self,
         target_id: u32,
-        mut request: WebviewCreateRequest,
+        request: WebviewCreateRequest,
         settings: NativeWebviewSettings,
     ) -> Result<WebviewHandle> {
         self.ensure_active()?;
@@ -106,20 +106,19 @@ impl WebviewClient {
         if request.id != settings.id {
             return Err(Error::from_reason("native settings controller ID mismatch"));
         }
-        if let Some(protocols) = request.https_intercept_protocol_list.clone() {
-            protocol::record_https_intercept(&self.session, &request.id, protocols)?;
-        }
-        request.event_options = callbacks::options_for(&self.session, &request.id)?;
         let id = request.id.clone();
-        let response: WebviewCreateResponse = self
-            .call(
-                "create-native",
-                WebviewNativeCreateRequest {
-                    target_id,
-                    webview: request,
-                    settings,
-                },
-            )
+        let response: WebviewCreateResponse =
+            create_with_call(&self.session, request, |request| async move {
+                self.call(
+                    "create-native",
+                    WebviewNativeCreateRequest {
+                        target_id,
+                        webview: request,
+                        settings,
+                    },
+                )
+                .await
+            })
             .await?;
         if response.id != id {
             return Err(Error::from_reason(
@@ -130,16 +129,13 @@ impl WebviewClient {
     }
 
     /// Creates the WebView described by `request` and returns its handle.
-    pub async fn create(&self, mut request: WebviewCreateRequest) -> Result<WebviewHandle> {
-        self.ensure_active()?;
-        request.validate()?;
-        if let Some(protocols) = request.https_intercept_protocol_list.clone() {
-            protocol::record_https_intercept(&self.session, &request.id, protocols)?;
-        }
-        request.event_options = callbacks::options_for(&self.session, &request.id)?;
+    pub async fn create(&self, request: WebviewCreateRequest) -> Result<WebviewHandle> {
         let request_id = request.id.clone();
-        let response: WebviewCreateResponse = self
-            .call::<WebviewCreateRequest, WebviewCreateResponse>("create", request)
+        let response: WebviewCreateResponse =
+            create_with_call(&self.session, request, |request| async move {
+                self.call::<WebviewCreateRequest, WebviewCreateResponse>("create", request)
+                    .await
+            })
             .await?;
         if response.id != request_id {
             return Err(Error::from_reason(
@@ -274,18 +270,7 @@ impl WebviewClient {
     /// staged before a failed `create` in this session.
     pub fn rollback_registrations(&self, webview_id: &str) -> Result<()> {
         self.ensure_active()?;
-        let callbacks_removed = callbacks::remove(&self.session, webview_id)?;
-        let proxies_dropped = js_proxy::remove_declarations(&self.session, webview_id)?;
-        let schemes_dropped = protocol::remove_declarations(&self.session, webview_id)?;
-        openharmony_ability::debug!(
-            "[webview] rolled back registrations for failed create of '{}': \
-             callbacks={}, proxy declarations={}, protocol schemes={}",
-            webview_id,
-            callbacks_removed,
-            proxies_dropped,
-            schemes_dropped
-        );
-        Ok(())
+        rollback_registrations_in(&self.session, webview_id)
     }
 
     pub(crate) async fn call<Request, Response>(
@@ -318,6 +303,62 @@ impl WebviewClient {
     }
 }
 
+/// Rolls back callbacks, JS proxy declarations, and per-WebView protocol declarations
+/// staged for `webview_id` in `session`.
+pub(crate) fn rollback_registrations_in(
+    session: &WebviewSessionState,
+    webview_id: &str,
+) -> Result<()> {
+    session.ensure_active()?;
+    let callbacks_removed = callbacks::remove(session, webview_id)?;
+    let proxies_dropped = js_proxy::remove_declarations(session, webview_id)?;
+    let schemes_dropped = protocol::remove_declarations(session, webview_id)?;
+    openharmony_ability::debug!(
+        "[webview] rolled back registrations for failed create of '{}': \
+         callbacks={}, proxy declarations={}, protocol schemes={}",
+        webview_id,
+        callbacks_removed,
+        proxies_dropped,
+        schemes_dropped
+    );
+    Ok(())
+}
+
+/// Stages per-WebView registrations, then invokes `call_fn` to create the controller.
+///
+/// When `call_fn` fails, the registrations staged before the call are rolled back.
+/// A rollback failure is logged and does not mask the original creation error.
+pub(crate) async fn create_with_call<F, Fut>(
+    session: &Arc<WebviewSessionState>,
+    mut request: WebviewCreateRequest,
+    call_fn: F,
+) -> Result<WebviewCreateResponse>
+where
+    F: FnOnce(WebviewCreateRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<WebviewCreateResponse>>,
+{
+    session.ensure_active()?;
+    request.validate()?;
+    if let Some(protocols) = request.https_intercept_protocol_list.clone() {
+        protocol::record_https_intercept(session, &request.id, protocols)?;
+    }
+    request.event_options = callbacks::options_for(session, &request.id)?;
+    let request_id = request.id.clone();
+    match call_fn(request).await {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            if let Err(rollback_error) = rollback_registrations_in(session, &request_id) {
+                openharmony_ability::warn!(
+                    "[webview] rollback after failed create of '{}' failed: {}",
+                    request_id,
+                    rollback_error
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn snapshot_call_options() -> BridgeCallOptions {
     BridgeCallOptions::default().with_timeout_ms(60_000)
 }
@@ -335,5 +376,112 @@ pub trait WebviewExt {
 impl WebviewExt for OpenHarmonyApp {
     fn webview(&self) -> Result<WebviewClient> {
         WebviewClient::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    use super::*;
+    use crate::{callbacks::WebviewCallbacks, WebviewJavascriptProxyBuilder};
+
+    fn block_on_ready<F: std::future::Future>(future: F) -> F::Output {
+        fn raw_waker() -> RawWaker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                raw_waker()
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        // SAFETY: the vtable callbacks ignore the null data pointer and only clone or drop it.
+        let waker = unsafe { Waker::from_raw(raw_waker()) };
+        let mut context = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("test future unexpectedly pending"),
+        }
+    }
+
+    fn stage_registrations(session: &Arc<WebviewSessionState>, id: &str) {
+        session
+            .callbacks
+            .write()
+            .unwrap()
+            .insert(id.to_owned(), WebviewCallbacks::default());
+        WebviewJavascriptProxyBuilder::new(id, "bridge")
+            .add_method("ping", |_, _| {})
+            .build_in_session(session)
+            .unwrap();
+        protocol::stage_test_declaration(session, id, "app").unwrap();
+    }
+
+    fn request_with_https_intercept(id: &str) -> WebviewCreateRequest {
+        let mut request = WebviewCreateRequest::new(id).url("https://example.com");
+        request.https_intercept_protocol_list = Some(vec!["asset".to_owned()]);
+        request
+    }
+
+    #[test]
+    fn create_failure_rolls_back_registrations() {
+        let session = Arc::new(WebviewSessionState::default());
+        stage_registrations(&session, "web");
+        let request = request_with_https_intercept("web");
+
+        let result = block_on_ready(create_with_call(&session, request, |_request| {
+            std::future::ready(Err(Error::from_reason("create failed")))
+        }));
+
+        let error = result.expect_err("create call failure must propagate");
+        assert!(error.to_string().contains("create failed"));
+        assert!(
+            session.callbacks.read().unwrap().get("web").is_none(),
+            "callbacks must be rolled back"
+        );
+        assert_eq!(
+            js_proxy::remove_declarations(&session, "web").unwrap(),
+            0,
+            "proxy declarations must be rolled back"
+        );
+        assert_eq!(
+            protocol::remove_declarations(&session, "web").unwrap(),
+            0,
+            "protocol declarations must be rolled back"
+        );
+        assert!(
+            !protocol::https_intercept_recorded(&session, "web"),
+            "https intercept assignment must be rolled back"
+        );
+    }
+
+    #[test]
+    fn create_success_keeps_registrations() {
+        let session = Arc::new(WebviewSessionState::default());
+        stage_registrations(&session, "web");
+        let request = request_with_https_intercept("web");
+
+        let response = block_on_ready(create_with_call(&session, request, |request| {
+            std::future::ready(Ok(WebviewCreateResponse { id: request.id }))
+        }))
+        .expect("create call success must propagate");
+
+        assert_eq!(response.id, "web");
+        assert!(session.callbacks.read().unwrap().contains_key("web"));
+        assert!(
+            protocol::https_intercept_recorded(&session, "web"),
+            "https intercept assignment must be kept"
+        );
+        assert_eq!(
+            js_proxy::remove_declarations(&session, "web").unwrap(),
+            1,
+            "proxy declarations must be kept"
+        );
+        assert_eq!(
+            protocol::remove_declarations(&session, "web").unwrap(),
+            1,
+            "protocol declarations must be kept"
+        );
     }
 }

@@ -20,7 +20,7 @@ struct ProxyMethod {
 }
 
 #[derive(Clone)]
-struct ProxyDeclaration {
+pub(crate) struct ProxyDeclaration {
     webview_id: String,
     object_name: String,
     methods: Vec<ProxyMethod>,
@@ -78,6 +78,20 @@ impl WebviewJavascriptProxyBuilder {
     }
 
     pub(crate) fn build_in_session(self, session: &Arc<WebviewSessionState>) -> Result<()> {
+        self.build_in_session_with(session, install)
+    }
+
+    /// Queues the declaration and installs it through the injected `install_fn`
+    /// when a controller is already attached. A failed install removes the
+    /// declaration pushed by this call before returning the error.
+    pub(crate) fn build_in_session_with<F>(
+        self,
+        session: &Arc<WebviewSessionState>,
+        install_fn: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Arc<WebviewSessionState>, ProxyDeclaration, &str, bool) -> Result<()>,
+    {
         let declaration = self.into_declaration()?;
         let declaration_to_install = {
             let mut state = session
@@ -97,7 +111,21 @@ impl WebviewJavascriptProxyBuilder {
             native_tag.map(|native_tag| (declaration, native_tag))
         };
         if let Some((declaration, native_tag)) = declaration_to_install {
-            install(session, declaration, &native_tag, true)?;
+            if let Err(error) = install_fn(session, declaration.clone(), &native_tag, true) {
+                if let Ok(mut state) = session.proxies.lock() {
+                    let remove_webview = match state.declarations.get_mut(&declaration.webview_id) {
+                        Some(declarations) => {
+                            declarations.pop();
+                            declarations.is_empty()
+                        }
+                        None => false,
+                    };
+                    if remove_webview {
+                        state.declarations.remove(&declaration.webview_id);
+                    }
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -339,6 +367,58 @@ mod tests {
         assert!(WebviewJavascriptProxyBuilder::new("web", "native")
             .build_in_session(&session)
             .is_err());
+    }
+
+    #[test]
+    fn build_in_session_install_failure_removes_declaration() {
+        let session = Arc::new(WebviewSessionState::default());
+        {
+            let mut state = session.proxies.lock().unwrap();
+            state
+                .attached_webviews
+                .insert("web".to_owned(), "tag-1".to_owned());
+        }
+
+        let result = WebviewJavascriptProxyBuilder::new("web", "native")
+            .add_method("echo", |_tag, _arguments| {})
+            .build_in_session_with(&session, |_, _, _, _| {
+                Err(Error::from_reason("injected install failure"))
+            });
+        assert!(result.is_err());
+        assert!(
+            !session
+                .proxies
+                .lock()
+                .unwrap()
+                .declarations
+                .contains_key("web"),
+            "failed install must remove the declaration pushed by this call"
+        );
+    }
+
+    #[test]
+    fn build_in_session_install_failure_tolerates_already_removed_declaration() {
+        let session = Arc::new(WebviewSessionState::default());
+        {
+            let mut state = session.proxies.lock().unwrap();
+            state
+                .attached_webviews
+                .insert("web".to_owned(), "tag-1".to_owned());
+        }
+
+        let result = WebviewJavascriptProxyBuilder::new("web", "native")
+            .add_method("echo", |_tag, _arguments| {})
+            .build_in_session_with(&session, |session, declaration, _, _| {
+                session
+                    .proxies
+                    .lock()
+                    .unwrap()
+                    .declarations
+                    .remove(&declaration.webview_id);
+                Err(Error::from_reason("injected install failure"))
+            });
+        assert!(result.is_err());
+        assert!(session.proxies.lock().unwrap().declarations.is_empty());
     }
 
     #[test]

@@ -43,6 +43,15 @@ impl Clone for TerminateAnswer {
     }
 }
 
+/// Origin of a [`Event::WindowResize`] notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeSource {
+    /// Outer window size change (`windowSizeChange`).
+    Window,
+    /// Render surface / drawable size change (`on_surface_changed`).
+    Surface,
+}
+
 #[derive(Clone)]
 pub enum Event<'a> {
     /// window stage create event
@@ -74,6 +83,7 @@ pub enum Event<'a> {
     WindowResize {
         window_id: i64,
         size: Size,
+        source: ResizeSource,
     },
     /// window rect change event
     /// alias window.on("windowRectChange")

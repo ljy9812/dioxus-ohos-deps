@@ -5,7 +5,7 @@ mod configuration;
 mod cursor;
 mod display_layout;
 mod draw;
-mod event;
+pub mod event;
 mod input;
 mod lifecycle;
 mod memory;

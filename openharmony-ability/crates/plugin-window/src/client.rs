@@ -19,9 +19,34 @@ use crate::{
         WindowMoveRequest, WindowPrivacyRequest, WindowRectsResponse, WindowResizeRequest,
         WindowShadowRequest, WindowStateResponse, WindowTitleButtonRectResponse,
         WindowTitleRequest, WindowTopmostRequest, WindowTouchableRequest,
+        WindowUserAttentionRequest,
     },
     WindowBridgePlugin,
 };
+
+const MIN_TOPMOST_API: u32 = 14;
+
+/// Rejects `set_window_topmost` on devices below API 14.
+pub(crate) fn ensure_topmost_supported(api: u32) -> Result<()> {
+    if api < MIN_TOPMOST_API {
+        return Err(Error::from_reason(format!(
+            "window topmost requires API {MIN_TOPMOST_API} (device API level is {api})"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalizes a request-user-attention kind (`None` means cancel).
+pub(crate) fn normalize_attention_kind(kind: Option<&str>) -> Result<&'static str> {
+    match kind {
+        None | Some("cancel") => Ok("cancel"),
+        Some("information") => Ok("information"),
+        Some("critical") => Ok("critical"),
+        Some(other) => Err(Error::from_reason(format!(
+            "unsupported window attention kind '{other}'"
+        ))),
+    }
+}
 
 /// Worker-safe facade for component-window queries and OS sub-window management.
 #[derive(Clone)]
@@ -346,6 +371,9 @@ impl WindowClient {
     /// On API < 14, the ArkTS side logs a warning and returns as a no-op.
     pub async fn set_window_topmost(&self, window_id: i64, topmost: bool) -> Result<()> {
         validate_window_id(window_id)?;
+        ensure_topmost_supported(
+            u32::try_from(openharmony_ability::sdk_api_version()).unwrap_or(0),
+        )?;
         self.call::<WindowTopmostRequest, WindowAcknowledgement>(
             "set-topmost",
             WindowTopmostRequest { window_id, topmost },
@@ -429,9 +457,18 @@ impl WindowClient {
     /// Emulates user attention via a system notification. Fire-and-forget on the
     /// ArkTS side: publish failures (including the 1600004 enable-notification
     /// retry path) are logged, not propagated — attention is best-effort.
-    pub async fn request_user_attention(&self, window_id: i64) -> Result<()> {
-        self.window_command("request-user-attention", window_id)
-            .await
+    pub async fn request_user_attention(&self, window_id: i64, kind: Option<&str>) -> Result<()> {
+        validate_window_id(window_id)?;
+        let kind = normalize_attention_kind(kind)?;
+        self.call::<WindowUserAttentionRequest, WindowAcknowledgement>(
+            "request-user-attention",
+            WindowUserAttentionRequest {
+                window_id,
+                kind: kind.to_owned(),
+            },
+        )
+        .await?
+        .ensure()
     }
 
     /// Notifies the IME of the cursor rect (physical pixels). Requires a focused

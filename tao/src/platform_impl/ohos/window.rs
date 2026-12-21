@@ -1,3 +1,6 @@
+#[cfg(all(target_env = "ohos", any(feature = "rwh_04", feature = "rwh_05")))]
+compile_error!("rwh_04/rwh_05 are not supported on OpenHarmony; enable rwh_06 (default) instead");
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -10,8 +13,8 @@ use openharmony_ability_plugin_window::WindowExt;
 
 use crate::dpi::{PhysicalPosition, PhysicalSize, PixelUnit, Position, Size};
 use crate::error::{self};
-use crate::keyboard::{KeyCode, NativeKeyCode};
 use crate::monitor;
+use crate::ohos_pure::{self, DeferredOutcome, VisibilityMirror};
 use crate::window::{self, Fullscreen, ResizeDirection, Theme, WindowSizeConstraints};
 
 use super::event_loop::{
@@ -773,13 +776,10 @@ pub(crate) struct Window {
   /// Title cache: the `title()` read-back for the `set_title` intent.
   /// OHOS has no synchronous title query (the ArkTS LocalStorage 'title'
   /// slot is write-only from tao), so the getter reads this app-owned cache
-  /// — the same "app-owned local mirror" family as `decorations`. NOT
-  /// seeded from the builder title: creation never displays it on OHOS
-  /// (it only serves as the label fallback for a spawned UIAbility
-  /// instance or a SubWindow when no explicit label was set), so a seeded
-  /// cache would report a title the title bar never showed. None until
-  /// the first `set_title` → `title()` returns the empty string
-  /// (pre-fix behavior for unset windows).
+  /// — the same "app-owned local mirror" family as `decorations`. Seeded
+  /// from the builder title so `title()` reports the requested title before
+  /// any runtime `set_title` call; an unset/empty builder title stays `None`
+  /// → `title()` returns the empty string.
   title: std::sync::Mutex<Option<String>>,
 }
 
@@ -1232,7 +1232,13 @@ impl Window {
       min_inner_height: AtomicU32::new(constraint_px(constraints.min_height)),
       max_inner_width: AtomicU32::new(constraint_px(constraints.max_width)),
       max_inner_height: AtomicU32::new(constraint_px(constraints.max_height)),
-      title: std::sync::Mutex::new(None),
+      title: std::sync::Mutex::new(ohos_pure::initial_title_cache(
+        if window_attrs.title.is_empty() {
+          None
+        } else {
+          Some(window_attrs.title.as_str())
+        },
+      )),
     };
 
     // Register the state mirror so the event loop's WindowStatusChanged arm
@@ -1442,6 +1448,27 @@ impl Window {
     );
   }
 
+  /// Dispatches an async setter via the cached client when available, or
+  /// queues a deferred op when the client is not yet initialized. Returns the
+  /// pure dispatch decision.
+  fn dispatch_setter<F, Fut>(&self, op: &str, make_future: F) -> DeferredOutcome
+  where
+    F: FnOnce(openharmony_ability_plugin_window::WindowClient) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
+    let cached = self.cached_client();
+    let outcome = ohos_pure::deferred_setter_outcome(cached.is_some(), self.window_id);
+    match outcome {
+      DeferredOutcome::NotSupported => {}
+      DeferredOutcome::Dispatch => match cached {
+        Some(client) => self.spawn_or_queue(make_future(client)),
+        None => self.spawn_or_queue_deferred(op, make_future),
+      },
+      DeferredOutcome::Queue => self.spawn_or_queue_deferred(op, make_future),
+    }
+    outcome
+  }
+
   /// #168 (design D1): seed/replay the creation-time attrs at build() tail.
   ///
   /// Both halves ride the existing setter channel -- every setter below funnels
@@ -1566,24 +1593,89 @@ impl Window {
     } else if plan.maximized {
       self.set_maximized(true);
     }
-    // focused: upstream never calls set_focus() from the attribute, and the
-    // OHOS backend does not consume the creation-time focus intent either --
-    // the window keeps its system-default focusability (keyboard events and
-    // IME binding intact). Persistent unfocusability is the explicit runtime
-    // `set_focusable(false)` API's business, not a creation attr. The
-    // attribute default is `true`, so only an explicit `false` reaches here
-    // (builder `focused(false)` and the tauri config `focus: false` forwarded
-    // by runtime-wry); emit a single searchable info line, exactly once per
-    // created window (this function runs once at the build() tail, and the
-    // pending-op replay lives in set_focusable, which never calls back here).
-    if !attrs.focused {
-      // window_id is always Some on this path: Window::new only seeds an
-      // already-created window (both creation branches resolve an id first).
-      if let Some(window_id) = self.window_id {
-        log::info!(
-          "[tao-ohos] creation attrs focused(false) is ignored for window {}: OpenHarmony has no create-unfocused-but-focusable expression, so the window stays focusable (keyboard events and IME work); call set_focusable(false) after creation if you need a persistently unfocusable window",
-          window_id
-        );
+    // p3 D8: apply the creation plan (geometry, background color,
+    // focus/focusable, visibility, preferred theme and the ignored window
+    // icon) for the first UIAbility main window (id 0), whose creation path
+    // does not pass WindowCreateParams. Queued through the deferred-op queue
+    // so the ops replay once the bridge client is ready.
+    if self.window_id == Some(0) {
+      let scale = self.scale_factor();
+      let inner_size = attrs.inner_size.map(|size| {
+        let physical = size.to_physical::<u32>(scale);
+        (physical.width, physical.height)
+      });
+      let position = attrs.position.map(|position| {
+        let physical = position.to_physical::<i32>(scale);
+        (physical.x, physical.y)
+      });
+      let background_color = attrs
+        .background_color
+        .map(|(r, g, b, _)| format!("#{r:02X}{g:02X}{b:02X}"));
+      let preferred_theme = attrs.preferred_theme.map(|theme| match theme {
+        Theme::Dark => "dark".to_owned(),
+        _ => "light".to_owned(),
+      });
+      let creation = ohos_pure::creation_plan(&ohos_pure::CreationInput {
+        inner_size,
+        position,
+        background_color,
+        focused: attrs.focused,
+        focusable: attrs.focusable,
+        visible: attrs.visible,
+        preferred_theme,
+        window_icon: attrs.window_icon.as_ref().map(|_| ()),
+      });
+      if creation.icon_ignored {
+        log::warn!("[tao-ohos] window_icon is not supported on OHOS; icon ignored");
+      }
+      if let Some((width, height)) = creation.inner_size {
+        self.spawn_or_queue_deferred("seed_creation_attrs", move |client| async move {
+          if let Err(e) = client
+            .resize_inner_window(0, width as i64, height as i64)
+            .await
+          {
+            log::warn!(
+              "[tao-ohos] creation inner_size seed failed for window 0: {:?}",
+              e
+            );
+          }
+        });
+      }
+      if let Some((x, y)) = creation.position {
+        self.spawn_or_queue_deferred("seed_creation_attrs", move |client| async move {
+          if let Err(e) = client.move_window_to(0, x as i64, y as i64).await {
+            log::warn!(
+              "[tao-ohos] creation position seed failed for window 0: {:?}",
+              e
+            );
+          }
+        });
+      }
+      if let Some(color_u32) = rgba_to_ohos_color(self.transparent, attrs.background_color) {
+        self.spawn_or_queue_deferred("seed_creation_attrs", move |client| async move {
+          if let Err(e) = client.set_window_background_color(0, color_u32).await {
+            log::warn!(
+              "[tao-ohos] creation background_color seed failed for window 0: {:?}",
+              e
+            );
+          }
+        });
+      }
+      if creation.focused {
+        self.set_focus();
+      }
+      if !creation.focusable {
+        self.set_focusable(false);
+      }
+      if !creation.visible {
+        self.set_visible(false);
+      }
+      if let Some(theme) = creation.preferred_theme.as_deref() {
+        let theme = match theme {
+          "dark" => Some(Theme::Dark),
+          _ => Some(Theme::Light),
+        };
+        self.set_theme(theme);
       }
     }
   }
@@ -1853,7 +1945,7 @@ impl Window {
     // Cache the intent for `title()`: even when the dispatch below fails, the
     // cache reflects what the app last asked for (app-owned intent mirror,
     // same family as the decorations bit).
-    *self.title.lock().expect("title cache poisoned") = Some(title.to_string());
+    *ohos_pure::lock_or_recover(&self.title) = Some(title.to_string());
     if let Some(window_id) = self.window_id {
       let Some(client) = self.bridge_client("set_title") else {
         return;
@@ -1923,16 +2015,25 @@ impl Window {
       // minimize() used as a hide primitive) carries no fullscreen/maximized
       // observation -- the two bits stay at their previously recorded intent
       // until a real windowStatusChange backfills them.
+      let before = VisibilityMirror {
+        visible: self.mirror.visible.load(Ordering::Acquire),
+        minimized: self.mirror.minimized.load(Ordering::Acquire),
+      };
       self.mirror.minimized.store(true, Ordering::Release);
       self.mirror.visible.store(false, Ordering::Release);
+      let mirror = Arc::clone(&self.mirror);
       self.spawn_or_queue_deferred("set_visible", move |client| async move {
-        if let Err(e) = client.minimize_window(window_id).await {
+        let result = client.minimize_window(window_id).await;
+        if let Err(e) = &result {
           log::warn!(
             "[tao-ohos] minimize_window (sub-window hide) failed for window {}: {:?}",
             window_id,
             e
           );
         }
+        let after = ohos_pure::rollback_visibility(before, result);
+        mirror.visible.store(after.visible, Ordering::Release);
+        mirror.minimized.store(after.minimized, Ordering::Release);
       });
       return;
     }
@@ -2613,7 +2714,9 @@ impl Window {
     self.decoration_flags.load(Ordering::Acquire) & FLAG_CLOSABLE != 0
   }
 
-  pub fn set_window_icon(&self, _window_icon: Option<crate::icon::Icon>) {}
+  pub fn set_window_icon(&self, _window_icon: Option<crate::icon::Icon>) {
+    log::warn!("[tao-ohos] set_window_icon is not supported on OHOS; icon ignored");
+  }
 
   pub fn set_cursor_icon(&self, icon: window::CursorIcon) {
     // TODO(issue 6): dispatched but not yet device-tested — verify style mapping
@@ -2658,22 +2761,12 @@ impl Window {
         error::NotSupportedError::new(),
       ));
     }
-    let window_id = self
-      .window_id
-      .ok_or_else(|| error::ExternalError::NotSupported(error::NotSupportedError::new()))?;
-    let client = match self.cached_client() {
-      Some(c) => c,
-      None => {
-        log::warn!(
-          "[tao-ohos] set_cursor_grab: WindowClient not initialized for window {}",
-          window_id
-        );
-        return Err(error::ExternalError::NotSupported(
-          error::NotSupportedError::new(),
-        ));
-      }
+    let Some(window_id) = self.window_id else {
+      return Err(error::ExternalError::NotSupported(
+        error::NotSupportedError::new(),
+      ));
     };
-    self.spawn_or_queue(async move {
+    self.dispatch_setter("set_cursor_grab", move |client| async move {
       match client.get_real_window_id(window_id).await {
         Ok(real_id) => {
           if let Err(e) = set_cursor_grab(real_id as i32, grab) {
@@ -2718,10 +2811,7 @@ impl Window {
       log::warn!("[tao-ohos] set_content_protection: no window id");
       return;
     };
-    let Some(client) = self.bridge_client("set_content_protection") else {
-      return;
-    };
-    self.spawn_or_queue(async move {
+    self.dispatch_setter("set_content_protection", move |client| async move {
       match client.get_real_window_id(window_id).await {
         Ok(real_id) => {
           if let Err(e) = set_window_privacy_mode(real_id as i32, enabled) {
@@ -2746,7 +2836,7 @@ impl Window {
     });
   }
 
-  pub fn request_user_attention(&self, _request_type: Option<window::UserAttentionType>) {
+  pub fn request_user_attention(&self, request_type: Option<window::UserAttentionType>) {
     // OHOS window layer has no requestAttention API. Emulated via
     // notificationManager on the ArkTS side (fire-and-forget; the plugin
     // handles the 1600004 enable-notification retry path).
@@ -2754,8 +2844,9 @@ impl Window {
       let Some(client) = self.bridge_client("request_user_attention") else {
         return;
       };
+      let kind = crate::ohos_pure::attention_kind_str(request_type);
       self.spawn_or_queue(async move {
-        if let Err(e) = client.request_user_attention(window_id).await {
+        if let Err(e) = client.request_user_attention(window_id, Some(kind)).await {
           log::warn!(
             "[tao-ohos] request_user_attention failed for window {}: {:?}",
             window_id,
@@ -2767,9 +2858,10 @@ impl Window {
   }
 
   pub fn set_cursor_position(&self, _: Position) -> Result<(), error::ExternalError> {
-    Err(error::ExternalError::NotSupported(
-      error::NotSupportedError::new(),
-    ))
+    ohos_pure::cursor_position_result().map_err(|message| {
+      log::debug!("[tao-ohos] {message}");
+      error::ExternalError::NotSupported(error::NotSupportedError::new())
+    })
   }
 
   pub fn cursor_position(&self) -> Result<PhysicalPosition<f64>, error::ExternalError> {
@@ -2780,34 +2872,22 @@ impl Window {
     // window_id is None for embedded webviews with no OS-level window — cursor-event
     // ignore is genuinely unsupported there, so surface NotSupported (per design D4).
     // Main window (window_id=0) and sub-windows (window_id>0) both proceed.
-    let window_id = self
-      .window_id
-      .ok_or_else(|| error::ExternalError::NotSupported(error::NotSupportedError::new()))?;
-    // Tauri `ignore=true` (pass events through to windows below) ↔ OHOS `touchable=false`
-    // (window does not consume touch/mouse events). The negation lives in this tao layer;
-    // the facade client passes `touchable` through verbatim. See design D4 mapping table.
-    // Lock-then-clone (#184): never hold the window_client lock across the
-    // dispatch.
-    if let Some(client) = self.cached_client() {
-      self.spawn_or_queue(async move {
-        if let Err(e) = client.set_window_touchable(window_id, !ignore).await {
-          warn!(
-            "set_ignore_cursor_events: set_window_touchable failed for window {}: {:?}",
-            window_id, e
-          );
-        }
-      });
-    } else {
-      // WindowClient not initialized (e.g. during early init) — surface NotSupported,
-      // matching the old TSFN-uninitialized error path.
-      warn!(
-        "set_ignore_cursor_events: WindowClient not initialized for window {}",
-        window_id
-      );
+    let Some(window_id) = self.window_id else {
       return Err(error::ExternalError::NotSupported(
         error::NotSupportedError::new(),
       ));
-    }
+    };
+    // Tauri `ignore=true` (pass events through to windows below) ↔ OHOS `touchable=false`
+    // (window does not consume touch/mouse events). The negation lives in this tao layer;
+    // the facade client passes `touchable` through verbatim. See design D4 mapping table.
+    self.dispatch_setter("set_ignore_cursor_events", move |client| async move {
+      if let Err(e) = client.set_window_touchable(window_id, !ignore).await {
+        warn!(
+          "set_ignore_cursor_events: set_window_touchable failed for window {}: {:?}",
+          window_id, e
+        );
+      }
+    });
     Ok(())
   }
 
@@ -2822,10 +2902,11 @@ impl Window {
     // WindowManager.setPointerVisible).
     // Restores the dispatch that the bridge facade migration dropped to a
     // no-op — the ArkTS implementation survived, only the Rust call was lost.
-    let Some(client) = self.bridge_client("set_cursor_visible") else {
+    let Some(_) = self.window_id else {
+      log::warn!("[tao-ohos] set_cursor_visible: no window id (not supported)");
       return;
     };
-    self.runtime.spawn(async move {
+    self.dispatch_setter("set_cursor_visible", move |client| async move {
       if let Err(e) = client.set_cursor_visible(visible).await {
         log::warn!("[tao-ohos] set_cursor_visible failed to dispatch: {:?}", e);
       }
@@ -2926,29 +3007,11 @@ impl Window {
 
   pub fn title(&self) -> String {
     // Cache-on-set read-back: OHOS has no synchronous title query. The cache
-    // carries the last set_title intent; None until the first set returns the
-    // empty string (the pre-fix return for never-titled windows).
-    self
-      .title
-      .lock()
-      .expect("title cache poisoned")
+    // carries the builder title seed and the last set_title intent; None
+    // returns the empty string.
+    ohos_pure::lock_or_recover(&self.title)
       .clone()
       .unwrap_or_default()
-  }
-
-  #[cfg(feature = "rwh_04")]
-  pub fn raw_window_handle_rwh_04(&self) -> rwh_04::RawWindowHandle {
-    unreachable!("rwh_04 is not supported on OpenHarmony");
-  }
-
-  #[cfg(feature = "rwh_05")]
-  pub fn raw_window_handle_rwh_05(&self) -> rwh_05::RawWindowHandle {
-    unreachable!("rwh_05 is not supported on OpenHarmony");
-  }
-
-  #[cfg(feature = "rwh_05")]
-  pub fn raw_display_handle_rwh_05(&self) -> rwh_05::RawDisplayHandle {
-    unreachable!("rwh_05 is not supported on OpenHarmony");
   }
 
   #[cfg(feature = "rwh_06")]
@@ -3066,14 +3129,6 @@ impl Drop for Window {
       });
     }
   }
-}
-
-pub fn keycode_to_scancode(_code: KeyCode) -> Option<u32> {
-  None
-}
-
-pub fn keycode_from_scancode(_scancode: u32) -> KeyCode {
-  KeyCode::Unidentified(NativeKeyCode::Unidentified)
 }
 
 #[cfg(test)]
@@ -3562,7 +3617,7 @@ mod tests {
       kind: OHOSWindowKind::SubWindow,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: mirror.clone(),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -3625,7 +3680,7 @@ mod tests {
       kind: OHOSWindowKind::UIAbility,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: mirror.clone(),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -3682,7 +3737,7 @@ mod tests {
       kind: OHOSWindowKind::SubWindow,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: mirror.clone(),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -3751,7 +3806,7 @@ mod tests {
       kind,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -3837,7 +3892,7 @@ mod tests {
       kind: OHOSWindowKind::SubWindow,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -3912,7 +3967,7 @@ mod tests {
       kind: OHOSWindowKind::SubWindow,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -3948,6 +4003,55 @@ mod tests {
     drop_pending_window_ops(FOCUS_ID);
   }
 
+  /// UT for p3 T1: the first UIAbility main window (id 0) seeds builder
+  /// geometry and background color through the deferred-op queue.
+  #[test]
+  fn ut_first_uiability_seeds_geometry() {
+    const MAIN_ID: i64 = 0;
+    test_unregister_pending_float(MAIN_ID);
+    drop_pending_window_ops(MAIN_ID);
+    test_register_pending_float(MAIN_ID);
+    assert!(!test_is_window_ready(MAIN_ID));
+
+    let window = Window {
+      app: OpenHarmonyApp::new(),
+      window_id: Some(MAIN_ID),
+      kind: OHOSWindowKind::UIAbility,
+      window_client: std::sync::Mutex::new(None),
+      bridge_refetch_warned: AtomicBool::new(false),
+      runtime: BridgeExecutor::test_executor(),
+      mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::UIAbility, true)),
+      decorations: AtomicBool::new(true),
+      title: std::sync::Mutex::new(Some("tao window".to_owned())),
+      transparent: false,
+      always_on_top: AtomicBool::new(false),
+      decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
+      min_inner_width: AtomicU32::new(0),
+      min_inner_height: AtomicU32::new(0),
+      max_inner_width: AtomicU32::new(0),
+      max_inner_height: AtomicU32::new(0),
+    };
+    let mut attrs = window::WindowAttributes::default();
+    attrs.inner_size = Some(Size::Physical(PhysicalSize::new(800, 600)));
+    attrs.position = Some(Position::Physical(PhysicalPosition::new(10, 20)));
+    attrs.background_color = Some((255, 0, 0, 255));
+    window.seed_creation_attrs(&attrs);
+
+    let queued_ops = PENDING_WINDOW_OPS
+      .lock()
+      .expect("PENDING_WINDOW_OPS poisoned")
+      .get(&MAIN_ID)
+      .map(|ops| ops.len())
+      .unwrap_or(0);
+    assert!(
+      queued_ops >= 2,
+      "first UIAbility window must queue geometry/background seeds (queued={queued_ops})"
+    );
+
+    test_unregister_pending_float(MAIN_ID);
+    drop_pending_window_ops(MAIN_ID);
+  }
+
   /// UT locking the runtime-focus API: the creation-leg revert must not
   /// weaken the explicit `set_focusable` path. On a pending window with an
   /// unresolvable bridge client, `set_focusable(false)` still enqueues exactly
@@ -3966,7 +4070,7 @@ mod tests {
       kind: OHOSWindowKind::SubWindow,
       window_client: std::sync::Mutex::new(None),
       bridge_refetch_warned: AtomicBool::new(false),
-      runtime: BridgeExecutor::new(),
+      runtime: BridgeExecutor::test_executor(),
       mirror: Arc::new(WindowStateMirror::new(OHOSWindowKind::SubWindow, true)),
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
@@ -4052,7 +4156,7 @@ mod tests {
           None
         }
       },
-      &BridgeExecutor::new(),
+      &BridgeExecutor::test_executor(),
       test_is_window_ready,
       HELD_ID,
       "ut_deferred_seed",
@@ -4099,7 +4203,7 @@ mod tests {
     test_register_pending_float(DEGRADED_ID);
     enqueue_deferred_window_op(
       || None::<DeferredSeedClient>,
-      &BridgeExecutor::new(),
+      &BridgeExecutor::test_executor(),
       test_is_window_ready,
       DEGRADED_ID,
       "ut_deferred_seed_degraded",

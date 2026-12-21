@@ -125,6 +125,7 @@ impl WinIcon {
     }
   }
 
+  #[allow(clippy::arc_with_non_send_sync)] // HICON handle is only used on the UI thread
   fn from_handle(handle: HICON) -> Self {
     Self {
       inner: Arc::new(unsafe { Owned::new(handle) }),

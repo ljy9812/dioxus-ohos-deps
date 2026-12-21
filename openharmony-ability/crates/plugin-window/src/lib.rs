@@ -34,7 +34,7 @@ pub use contracts::{
     WindowIdRequest, WindowInputRegionRequest, WindowKeepScreenOnRequest, WindowLimitsRequest,
     WindowMoveRequest, WindowPrivacyRequest, WindowRectsResponse, WindowResizeRequest,
     WindowShadowRequest, WindowStateResponse, WindowTitleButtonRectResponse, WindowTitleRequest,
-    WindowTopmostRequest, WindowTouchableRequest,
+    WindowTopmostRequest, WindowTouchableRequest, WindowUserAttentionRequest,
 };
 
 mod cursor;
@@ -225,6 +225,7 @@ fn request_window_close(window_id: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
+        client::{ensure_topmost_supported, normalize_attention_kind},
         contracts::{
             validate_client_rects_response, validate_limits_args, validate_platform_integer,
             validate_real_window_id, validate_resize_args, MAX_SAFE_JAVASCRIPT_INTEGER,
@@ -237,7 +238,7 @@ mod tests {
         WindowDisplayBoundsRequest, WindowDisplayGeometry, WindowIdRequest,
         WindowInputRegionRequest, WindowLimitsRequest, WindowMoveRequested, WindowMoveResponse,
         WindowMoveSubscription, WindowPrivacyRequest, WindowRectsResponse, WindowResizeRequest,
-        WindowShadowRequest, WindowTitleButtonRectResponse,
+        WindowShadowRequest, WindowTitleButtonRectResponse, WindowUserAttentionRequest,
     };
     use openharmony_ability::{
         AvoidArea, BridgeContextRequirement, BridgeNapiType, BridgePlugin, PluginLifecycleEvent,
@@ -757,5 +758,43 @@ mod tests {
         fn assert_send_sync_debug<T: Send + Sync + std::fmt::Debug>() {}
         assert_send_sync::<WindowClient>();
         assert_send_sync_debug::<WindowMoveSubscription>();
+    }
+
+    #[test]
+    fn topmost_below_api14_is_unsupported() {
+        for api in [0, 13] {
+            let error = ensure_topmost_supported(api).unwrap_err();
+            assert!(error.to_string().contains("API 14"), "{error}");
+        }
+    }
+
+    #[test]
+    fn topmost_api14_is_supported() {
+        assert!(ensure_topmost_supported(14).is_ok());
+        assert!(ensure_topmost_supported(20).is_ok());
+    }
+
+    #[test]
+    fn attention_kind_accepts_information_and_critical() {
+        assert_eq!(normalize_attention_kind(None).unwrap(), "cancel");
+        assert_eq!(normalize_attention_kind(Some("cancel")).unwrap(), "cancel");
+        assert_eq!(
+            normalize_attention_kind(Some("information")).unwrap(),
+            "information"
+        );
+        assert_eq!(
+            normalize_attention_kind(Some("critical")).unwrap(),
+            "critical"
+        );
+        assert_eq!(
+            WindowUserAttentionRequest::TYPE_NAME,
+            "ohos.window.UserAttentionRequest"
+        );
+    }
+
+    #[test]
+    fn attention_kind_rejects_unknown() {
+        let error = normalize_attention_kind(Some("bogus")).unwrap_err();
+        assert!(error.to_string().contains("attention"), "{error}");
     }
 }

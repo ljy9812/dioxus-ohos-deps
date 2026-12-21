@@ -11,6 +11,7 @@ export const CLOSE_RESPONSE_TYPE = "ohos.window.CloseResponse";
 export const AVOID_AREA_REQUEST_TYPE = "ohos.window.AvoidAreaRequest";
 export const AVOID_AREA_RESPONSE_TYPE = "ohos.window.AvoidAreaResponse";
 export const WINDOW_ID_REQUEST_TYPE = "ohos.window.WindowIdRequest";
+export const USER_ATTENTION_REQUEST_TYPE = "ohos.window.UserAttentionRequest";
 export const DECORATIONS_REQUEST_TYPE = "ohos.window.DecorationsRequest";
 export const FULLSCREEN_REQUEST_TYPE = "ohos.window.FullscreenRequest";
 export const COLOR_REQUEST_TYPE = "ohos.window.ColorRequest";
@@ -97,6 +98,11 @@ export interface ParsedAvoidAreaRequest {
 
 export interface WindowIdRequest {
   windowId: number;
+}
+
+export interface WindowUserAttentionRequest {
+  windowId: number;
+  kind: string;
 }
 
 export interface WindowDecorationsRequest {
@@ -466,6 +472,20 @@ export function parseWindowIdRequest(payload: BridgeTypedValue): WindowIdRequest
   const request = payload.value as WindowIdRequest;
   if (!isWindowId(request?.windowId)) {
     throw new Error("windowId must be a non-negative integer");
+  }
+  return request;
+}
+
+export function parseUserAttentionRequest(payload: BridgeTypedValue): WindowUserAttentionRequest {
+  if (payload.typeName !== USER_ATTENTION_REQUEST_TYPE || typeof payload.value !== "object") {
+    throw new Error(`ohos.window.request-user-attention requires bridge type ${USER_ATTENTION_REQUEST_TYPE}`);
+  }
+  const request = payload.value as WindowUserAttentionRequest;
+  if (!isWindowId(request?.windowId) || typeof request.kind !== "string") {
+    throw new Error("request-user-attention requires a valid windowId and string kind");
+  }
+  if (request.kind !== "cancel" && request.kind !== "information" && request.kind !== "critical") {
+    throw new Error(`request-user-attention kind must be cancel, information, or critical: ${request.kind}`);
   }
   return request;
 }

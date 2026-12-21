@@ -137,6 +137,16 @@ fn sanitize_vp(vp: f32) -> f32 {
     }
 }
 
+fn scale_with_fallback(result: std::result::Result<f32, impl std::fmt::Display>) -> f32 {
+    match result {
+        Ok(vp) => sanitize_vp(vp),
+        Err(error) => {
+            crate::warn!("default_display_virtual_pixel_ratio() failed: {error}");
+            FALLBACK_VIRTUAL_PIXEL_RATIO
+        }
+    }
+}
+
 /// The default display's virtual pixel ratio (physical px per logical vp).
 ///
 /// Wraps `default_display_virtual_pixel_ratio()` (`@since 12`), degrading
@@ -144,7 +154,12 @@ fn sanitize_vp(vp: f32) -> f32 {
 /// ratio is purely geometric (`vp -> px`) and is unaffected by system font-size
 /// scaling.
 pub fn virtual_pixel_ratio() -> f32 {
-    sanitize_vp(default_display_virtual_pixel_ratio().unwrap_or(0.0))
+    scale_with_fallback(default_display_virtual_pixel_ratio())
+}
+
+/// Display name used when the platform reports no usable name.
+pub(crate) fn fallback_display_name(id: u32) -> String {
+    format!("Display {id}")
 }
 
 /// One display snapshot, consumed by windowing monitor handles.
@@ -206,25 +221,31 @@ pub fn all_displays() -> Vec<DisplaySnapshot> {
             );
         }
     }
-    default_display_fallback()
+    default_display_fallback(default_display_id().unwrap_or(0) as u32)
 }
 
-fn default_display_fallback() -> Vec<DisplaySnapshot> {
-    let id = default_display_id().unwrap_or(0) as u32;
+fn default_display_fallback(id: u32) -> Vec<DisplaySnapshot> {
     let (fallback_position, cached_rates) = layout_info_of(id);
     let (x, y) = position_with_fallback(id, fallback_position);
     let refresh_rate = default_display_refresh_rate().unwrap_or(0);
     let supported_refresh_rates = merge_refresh_rates(cached_rates, refresh_rate);
+    let scale = match default_display_scaled_density() {
+        Ok(density) => density as f64,
+        Err(error) => {
+            crate::warn!("default_display_scaled_density() failed: {error}");
+            FALLBACK_VIRTUAL_PIXEL_RATIO as f64
+        }
+    };
     vec![DisplaySnapshot {
         id,
-        name: "OpenHarmony Device".to_string(),
+        name: fallback_display_name(id),
         x,
         y,
         width: default_display_width().unwrap_or(0).max(0) as u32,
         height: default_display_height().unwrap_or(0).max(0) as u32,
         refresh_rate,
         supported_refresh_rates,
-        scale: default_display_scaled_density().unwrap_or(0.0) as f64,
+        scale,
     }]
 }
 
@@ -287,5 +308,25 @@ mod tests {
         assert_eq!(layout_info_of(42), (Some((1920, -100)), vec![60, 120]));
         assert_eq!(layout_info_of(99), (None, Vec::new()));
         set_display_layout(Vec::new());
+    }
+
+    #[test]
+    fn layout_scale_failure_warns_and_falls_back_to_one() {
+        assert_eq!(
+            scale_with_fallback(Err::<f32, &str>("query failed")),
+            FALLBACK_VIRTUAL_PIXEL_RATIO
+        );
+        assert_eq!(scale_with_fallback(Ok::<f32, &str>(2.5)), 2.5);
+        assert_eq!(scale_with_fallback(Ok::<f32, &str>(0.0)), 1.0);
+    }
+
+    #[test]
+    fn display_fallback_name_uses_display_id() {
+        assert_eq!(fallback_display_name(7), "Display 7");
+        let snapshots = default_display_fallback(7);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].id, 7);
+        assert_eq!(snapshots[0].name, "Display 7");
+        assert!(snapshots[0].scale > 0.0);
     }
 }

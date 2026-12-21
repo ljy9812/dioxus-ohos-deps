@@ -352,6 +352,8 @@ mod custom_protocol_workaround;
 mod error;
 #[cfg(any(target_os = "android", test))]
 mod inject_initialization_scripts;
+#[cfg(any(target_env = "ohos", test))]
+mod ohos_pure;
 mod proxy;
 #[cfg(any(
   target_os = "macos",
@@ -571,6 +573,10 @@ struct WebViewAttributes<'a> {
   pub id: Option<WebViewId<'a>>,
 
   /// Web context to be shared with this webview.
+  ///
+  /// ## Platform-specific:
+  ///
+  /// - **OpenHarmony**: unsupported, ignored.
   #[allow(unused)]
   pub context: Option<&'a mut WebContext>,
 
@@ -786,6 +792,10 @@ struct WebViewAttributes<'a> {
   /// ## Platform-specific
   ///
   /// This configuration only impacts macOS.
+  ///
+  /// ## Platform-specific:
+  ///
+  /// - **OpenHarmony**: unsupported, ignored.
   pub accept_first_mouse: bool,
 
   /// Indicates whether horizontal swipe gestures trigger backward and forward page navigation.
@@ -795,6 +805,7 @@ struct WebViewAttributes<'a> {
   /// - Windows: Setting to `false` does nothing on WebView2 Runtime version before 92.0.902.0,
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10902-prerelease>
   ///
+  ///   - **OpenHarmony:** Unsupported (explicitly ignored on create).
   /// - **Android / iOS / OpenHarmony:** Unsupported.
   pub back_forward_navigation_gestures: bool,
 
@@ -825,14 +836,17 @@ struct WebViewAttributes<'a> {
   /// Set a proxy configuration for the webview. Supports HTTP CONNECT and SOCKSv5 proxies
   ///
   /// - **macOS**: Requires macOS 14.0+ and the `mac-proxy` feature flag to be enabled.
-  /// - **Android / iOS / OpenHarmony:** Not supported.
+  /// - **Android / iOS / OpenHarmony:** Not supported (OHOS: unsupported, ignored).
   pub proxy_config: Option<ProxyConfig>,
 
   /// Whether the webview should be focused when created.
   ///
   /// ## Platform-specific:
   ///
-  /// - **macOS / Android / iOS / OpenHarmony:** Unsupported.
+  /// - **macOS / Android / iOS**: Unsupported.
+  /// - **OpenHarmony**: Supported — the focus request is applied after
+  ///   creation (`handle.focus()`), queued until the create handshake
+  ///   completes.
   pub focused: bool,
 
   /// The webview bounds. Defaults to `x: 0, y: 0, width: 200, height: 200`.
@@ -851,6 +865,7 @@ struct WebViewAttributes<'a> {
   /// - **Linux / Windows / Android**: Unsupported. Workarounds like a pending WebLock transaction might suffice.
   /// - **iOS**: Supported since version 17.0+.
   /// - **macOS**: Supported since version 14.0+.
+  /// - **OpenHarmony**: unsupported, ignored.
   ///
   /// see <https://github.com/tauri-apps/tauri/issues/5250#issuecomment-2569380578>
   pub background_throttling: Option<BackgroundThrottlingPolicy>,
@@ -874,6 +889,7 @@ struct WebViewAttributes<'a> {
   ///   elements in some cases. When this option is `false`, that autofill
   ///   behavior will be disabled.
   /// - **macOS / Linux / Android / iOS**: Unsupported and ignored.
+  /// - **OpenHarmony**: unsupported, ignored.
   pub general_autofill_enabled: bool,
 }
 
@@ -2109,6 +2125,14 @@ impl WebViewBuilderExtAndroid for WebViewBuilder<'_> {
 pub struct PlatformSpecificWebViewAttributes {
   /// The OS-level window ID, used to distinguish main (0) vs sub-windows.
   pub window_id: Option<i64>,
+  /// Optional opaque parent container handle issued by the built-in `ohos.node` plugin.
+  pub parent_handle: Option<u32>,
+  /// Enables ArkWeb DOM storage (localStorage/sessionStorage) when set.
+  pub dom_storage_access: Option<bool>,
+  /// Mounts the WebView into the underlay layer behind the native surface when set.
+  pub underlay: Option<bool>,
+  /// Uses ArkWeb's native keyboard input directly when set.
+  pub native_keyboard: Option<bool>,
   /// Whether to use `https://` origin for custom protocols (for secure-context support).
   pub use_https: bool,
   /// Enable transparent overlay for drag-drop when ArkWeb doesn't bubble OS file drag events.
@@ -2138,6 +2162,36 @@ pub trait WebViewBuilderExtOhos {
   ///   navigation handler can route a close convention URL into the
   ///   runtime's close workflow).
   fn with_window_id(self, window_id: i64) -> Self;
+
+  /// Sets the opaque parent container handle issued by the built-in
+  /// `ohos.node` plugin. Mounts the webview into that component tree.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** forwarded as `WebviewCreateRequest.parent_handle`.
+  fn with_parent_handle(self, handle: u32) -> Self;
+
+  /// Enables or disables ArkWeb DOM storage (localStorage/sessionStorage).
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** forwarded as `WebviewCreateRequest.dom_storage_access`.
+  fn with_dom_storage_access(self, enabled: bool) -> Self;
+
+  /// Mounts the WebView into the underlay layer behind the native XComponent
+  /// surface.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** forwarded as `WebviewCreateRequest.underlay`.
+  fn with_underlay(self, enabled: bool) -> Self;
+
+  /// Uses ArkWeb's native keyboard input directly instead of the legacy shim.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** forwarded as `WebviewCreateRequest.native_keyboard`.
+  fn with_native_keyboard(self, enabled: bool) -> Self;
 
   /// Enables HTTPS scheme for custom protocols.
   ///
@@ -2194,6 +2248,26 @@ pub trait WebViewBuilderExtOhos {
 impl WebViewBuilderExtOhos for WebViewBuilder<'_> {
   fn with_window_id(mut self, window_id: i64) -> Self {
     self.platform_specific.window_id = Some(window_id);
+    self
+  }
+
+  fn with_parent_handle(mut self, handle: u32) -> Self {
+    self.platform_specific.parent_handle = Some(handle);
+    self
+  }
+
+  fn with_dom_storage_access(mut self, enabled: bool) -> Self {
+    self.platform_specific.dom_storage_access = Some(enabled);
+    self
+  }
+
+  fn with_underlay(mut self, enabled: bool) -> Self {
+    self.platform_specific.underlay = Some(enabled);
+    self
+  }
+
+  fn with_native_keyboard(mut self, enabled: bool) -> Self {
+    self.platform_specific.native_keyboard = Some(enabled);
     self
   }
 
@@ -2335,9 +2409,10 @@ impl WebView {
   ///
   /// - **OpenHarmony**: a script that produces no value (`undefined`) reaches
   ///   the callback as an **empty string**, which is not a JSON serialization
-  ///   product (a thrown JS exception still arrives as the literal `"null"`).
-  ///   Missing-value detection written against WebView2's `"null"` will
-  ///   misfire here.
+  ///   product. An evaluation failure (including a thrown JS exception) reaches
+  ///   the callback as a JSON error object `{"error":"<message>"}`, so awaiting
+  ///   promises settle with an observable error instead of hanging. Missing-
+  ///   value detection written against WebView2's `"null"` will misfire here.
   pub fn evaluate_script_with_callback(
     &self,
     js: &str,

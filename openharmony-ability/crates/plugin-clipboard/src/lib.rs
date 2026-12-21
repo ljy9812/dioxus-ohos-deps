@@ -52,10 +52,11 @@ pub struct ClipboardMimeSnapshot {
     pub available: Vec<String>,
 }
 
-/// Convenience snapshot of plain text, PNG image bytes, and file URIs on the clipboard.
+/// Convenience snapshot of plain text, HTML, PNG image bytes, and file URIs on the clipboard.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardContent {
     pub text: Option<String>,
+    pub html: Option<String>,
     pub png: Option<Vec<u8>>,
     pub uris: Vec<String>,
 }
@@ -233,32 +234,16 @@ impl ClipboardClient {
     }
 
     pub async fn read_content(&self) -> Result<ClipboardContent> {
-        let mut content = ClipboardContent::default();
         let board = native_board()?;
         if !board.has_data() {
-            return Ok(content);
+            return Ok(ClipboardContent::default());
         }
-        for entry in read_native(&board, None, false)?
-            .records
-            .into_iter()
-            .flatten()
-        {
-            match entry.format.as_str() {
-                "text/plain" if content.text.is_none() => {
-                    content.text = Some(utf8(entry.bytes, "text/plain")?);
-                }
-                "image/png" if content.png.is_none() => {
-                    content.png = Some(entry.bytes);
-                }
-                "text/uri-list" => {
-                    let uri = utf8(entry.bytes, "text/uri-list")?;
-                    validate_uri(&uri)?;
-                    content.uris.push(uri);
-                }
-                _ => {}
-            }
-        }
-        Ok(content)
+        collect_content_entries(
+            read_native(&board, None, false)?
+                .records
+                .into_iter()
+                .flatten(),
+        )
     }
 
     pub async fn write_text(&self, text: impl Into<String>) -> Result<()> {
@@ -380,50 +365,129 @@ const MAX_PIXEL_MAP_DIMENSION: u32 = 8192;
 const MAX_PIXEL_MAP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_PIXELMAP_BYTES: usize = 128 * 1024 * 1024;
 
+fn collect_content_entries(entries: impl IntoIterator<Item = Entry>) -> Result<ClipboardContent> {
+    let mut content = ClipboardContent::default();
+    for entry in entries {
+        match entry.format.as_str() {
+            "text/plain" if content.text.is_none() => {
+                content.text = Some(utf8(entry.bytes, "text/plain")?);
+            }
+            "text/html" if content.html.is_none() => {
+                content.html = Some(utf8(entry.bytes, "text/html")?);
+            }
+            "image/png" if content.png.is_none() => {
+                content.png = Some(entry.bytes);
+            }
+            "text/uri-list" => {
+                let uri = utf8(entry.bytes, "text/uri-list")?;
+                validate_uri(&uri)?;
+                content.uris.push(uri);
+            }
+            _ => {}
+        }
+    }
+    Ok(content)
+}
+
+#[cfg(test)]
 fn check_pixel_map_decode_budget(width: u32, height: u32, remaining_budget: &mut usize) -> bool {
+    claim_pixel_map_budget(width, height, remaining_budget).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelMapDecodeError {
+    InvalidImage,
+    UnsupportedDimensions,
+    BudgetExceeded,
+    DecodeFailed,
+}
+
+impl std::fmt::Display for PixelMapDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidImage => "clipboard image data could not be parsed",
+            Self::UnsupportedDimensions => "clipboard image dimensions are unsupported",
+            Self::BudgetExceeded => "clipboard image decode exceeds pixel map budget",
+            Self::DecodeFailed => "clipboard image decoding failed",
+        })
+    }
+}
+
+fn validate_pixel_map_dimensions(
+    width: u32,
+    height: u32,
+) -> std::result::Result<usize, PixelMapDecodeError> {
     if width == 0
         || height == 0
         || width > MAX_PIXEL_MAP_DIMENSION
         || height > MAX_PIXEL_MAP_DIMENSION
     {
-        return false;
+        return Err(PixelMapDecodeError::UnsupportedDimensions);
     }
-    let Some(decoded_bytes) = (width as usize)
+    (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
-    else {
-        return false;
-    };
-    if decoded_bytes > MAX_PIXEL_MAP_BYTES || decoded_bytes > *remaining_budget {
-        return false;
-    }
-    *remaining_budget -= decoded_bytes;
-    true
+        .ok_or(PixelMapDecodeError::UnsupportedDimensions)
 }
 
-fn decode_image_to_pixel_map(bytes: &[u8], remaining_budget: &mut usize) -> Option<PixelMap> {
-    let source = ImageSource::create_from_data(bytes).ok()?;
-    let info = source.image_info(0).ok()?;
-    let width = info.width().ok()?;
-    let height = info.height().ok()?;
+fn claim_pixel_map_budget(
+    width: u32,
+    height: u32,
+    remaining_budget: &mut usize,
+) -> std::result::Result<(), PixelMapDecodeError> {
+    let decoded_bytes = validate_pixel_map_dimensions(width, height)?;
+    if decoded_bytes > MAX_PIXEL_MAP_BYTES || decoded_bytes > *remaining_budget {
+        return Err(PixelMapDecodeError::BudgetExceeded);
+    }
+    *remaining_budget -= decoded_bytes;
+    Ok(())
+}
+
+fn decode_image_checked<T, F>(
+    bytes: &[u8],
+    remaining_budget: &mut usize,
+    decode_fn: F,
+) -> std::result::Result<T, PixelMapDecodeError>
+where
+    F: FnOnce(&[u8], &mut usize) -> std::result::Result<T, PixelMapDecodeError>,
+{
     let before = *remaining_budget;
-    if !check_pixel_map_decode_budget(width, height, remaining_budget) {
-        return None;
-    }
-    let mut options = match DecodingOptions::new() {
-        Ok(options) => options,
-        Err(_) => {
+    match decode_fn(bytes, remaining_budget) {
+        Ok(value) => Ok(value),
+        Err(error) => {
             *remaining_budget = before;
-            return None;
-        }
-    };
-    match source.create_pixelmap(&mut options) {
-        Ok(pixel_map) => Some(pixel_map),
-        Err(_) => {
-            *remaining_budget = before;
-            None
+            Err(error)
         }
     }
+}
+
+fn decode_native_pixel_map(
+    bytes: &[u8],
+    remaining_budget: &mut usize,
+) -> std::result::Result<PixelMap, PixelMapDecodeError> {
+    let source =
+        ImageSource::create_from_data(bytes).map_err(|_| PixelMapDecodeError::InvalidImage)?;
+    let info = source
+        .image_info(0)
+        .map_err(|_| PixelMapDecodeError::InvalidImage)?;
+    let width = info
+        .width()
+        .map_err(|_| PixelMapDecodeError::InvalidImage)?;
+    let height = info
+        .height()
+        .map_err(|_| PixelMapDecodeError::InvalidImage)?;
+    claim_pixel_map_budget(width, height, remaining_budget)?;
+    let mut options = DecodingOptions::new().map_err(|_| PixelMapDecodeError::DecodeFailed)?;
+    source
+        .create_pixelmap(&mut options)
+        .map_err(|_| PixelMapDecodeError::DecodeFailed)
+}
+
+fn decode_image_to_pixel_map(
+    bytes: &[u8],
+    remaining_budget: &mut usize,
+) -> std::result::Result<PixelMap, PixelMapDecodeError> {
+    decode_image_checked(bytes, remaining_budget, decode_native_pixel_map)
 }
 
 fn should_skip_auto_pixel_map(entries: &[NativeEntry]) -> bool {
@@ -472,18 +536,27 @@ fn write_native(records: Vec<Vec<NativeEntry>>) -> Result<()> {
                         .map_err(native_error)?;
                     if !attached_pixel_map && is_raster_image_format(&entry.format) {
                         let budget_before = remaining_pixel_map_budget;
-                        if let Some(pixel_map) =
-                            decode_image_to_pixel_map(&entry.bytes, &mut remaining_pixel_map_budget)
-                        {
-                            let attached = UdsPixelMap::try_new().ok().is_some_and(|uds| {
-                                uds.set_pixel_map(&pixel_map.handle()).is_ok()
-                                    && record.add(uds.into()).is_ok()
-                            });
-                            if attached {
-                                pixel_map_owners.push(pixel_map);
-                                attached_pixel_map = true;
-                            } else {
-                                remaining_pixel_map_budget = budget_before;
+                        match decode_image_to_pixel_map(
+                            &entry.bytes,
+                            &mut remaining_pixel_map_budget,
+                        ) {
+                            Ok(pixel_map) => {
+                                let attached = UdsPixelMap::try_new().ok().is_some_and(|uds| {
+                                    uds.set_pixel_map(&pixel_map.handle()).is_ok()
+                                        && record.add(uds.into()).is_ok()
+                                });
+                                if attached {
+                                    pixel_map_owners.push(pixel_map);
+                                    attached_pixel_map = true;
+                                } else {
+                                    remaining_pixel_map_budget = budget_before;
+                                }
+                            }
+                            Err(error) => {
+                                openharmony_ability::warn!(
+                                    "[clipboard] skipping automatic pixel map for {}: {error}",
+                                    entry.format
+                                );
                             }
                         }
                     }
@@ -682,5 +755,124 @@ mod tests {
             format: mime::PASTEBOARD_PIXEL_MAP_MIME.into(),
             bytes: vec![3],
         })]));
+    }
+
+    fn entry(format: &str, bytes: &[u8]) -> Entry {
+        Entry {
+            format: format.into(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn clipboard_read_includes_html_entry() {
+        let content = collect_content_entries(vec![
+            entry("text/plain", b"a"),
+            entry("text/html", b"<b>x</b>"),
+        ])
+        .unwrap();
+        assert_eq!(content.text.as_deref(), Some("a"));
+        assert_eq!(content.html.as_deref(), Some("<b>x</b>"));
+        assert!(content.png.is_none());
+        assert!(content.uris.is_empty());
+
+        let plain = collect_content_entries(vec![entry("text/plain", b"a")]).unwrap();
+        assert_eq!(plain.html, None);
+    }
+
+    #[test]
+    fn clipboard_invalid_utf8_html_is_invalid_text() {
+        let error = collect_content_entries(vec![entry("text/html", &[0xff])]).unwrap_err();
+        assert_eq!(
+            error,
+            ClipboardError::InvalidText {
+                mime: "text/html".into()
+            }
+        );
+    }
+
+    #[test]
+    fn clipboard_invalid_image_is_decode_error() {
+        let mut budget = MAX_TOTAL_PIXELMAP_BYTES;
+        let error = decode_image_checked::<u8, _>(b"not-an-image", &mut budget, |_, _| {
+            Err(PixelMapDecodeError::InvalidImage)
+        })
+        .unwrap_err();
+        assert_eq!(error, PixelMapDecodeError::InvalidImage);
+
+        assert_eq!(
+            validate_pixel_map_dimensions(0, 10),
+            Err(PixelMapDecodeError::UnsupportedDimensions)
+        );
+        assert_eq!(
+            validate_pixel_map_dimensions(MAX_PIXEL_MAP_DIMENSION + 1, 1),
+            Err(PixelMapDecodeError::UnsupportedDimensions)
+        );
+
+        let mut empty_budget = 0;
+        let error = decode_image_checked::<u8, _>(b"img", &mut empty_budget, |_, budget| {
+            claim_pixel_map_budget(1, 1, budget)?;
+            Ok(1)
+        })
+        .unwrap_err();
+        assert_eq!(error, PixelMapDecodeError::BudgetExceeded);
+        assert_eq!(empty_budget, 0);
+
+        let mut budget = MAX_TOTAL_PIXELMAP_BYTES;
+        let error = decode_image_checked::<u8, _>(b"img", &mut budget, |_, budget| {
+            claim_pixel_map_budget(2, 2, budget)?;
+            Err(PixelMapDecodeError::DecodeFailed)
+        })
+        .unwrap_err();
+        assert_eq!(error, PixelMapDecodeError::DecodeFailed);
+        assert_eq!(budget, MAX_TOTAL_PIXELMAP_BYTES);
+
+        let mut budget = MAX_TOTAL_PIXELMAP_BYTES;
+        let decoded = decode_image_checked::<u8, _>(b"img", &mut budget, |_, _| Ok(7)).unwrap();
+        assert_eq!(decoded, 7);
+    }
+
+    #[test]
+    fn clipboard_collects_png_uris_and_ignores_unknown_formats() {
+        let content = collect_content_entries(vec![
+            entry("image/png", &[1, 2, 3]),
+            entry("image/png", &[9]),
+            entry("text/uri-list", b"file:///a.txt"),
+            entry("text/uri-list", b"file:///b.txt"),
+            entry("application/x-unknown", b"ignored"),
+        ])
+        .unwrap();
+        assert_eq!(content.png, Some(vec![1, 2, 3]));
+        assert_eq!(
+            content.uris,
+            vec!["file:///a.txt".to_owned(), "file:///b.txt".to_owned()]
+        );
+        assert!(content.text.is_none());
+        assert!(content.html.is_none());
+
+        assert!(
+            collect_content_entries(vec![entry("text/uri-list", b"http://example.com")]).is_err()
+        );
+        assert!(collect_content_entries(vec![entry("text/uri-list", &[0xff])]).is_err());
+    }
+
+    #[test]
+    fn pixel_map_decode_error_display_messages() {
+        assert_eq!(
+            PixelMapDecodeError::InvalidImage.to_string(),
+            "clipboard image data could not be parsed"
+        );
+        assert_eq!(
+            PixelMapDecodeError::UnsupportedDimensions.to_string(),
+            "clipboard image dimensions are unsupported"
+        );
+        assert_eq!(
+            PixelMapDecodeError::BudgetExceeded.to_string(),
+            "clipboard image decode exceeds pixel map budget"
+        );
+        assert_eq!(
+            PixelMapDecodeError::DecodeFailed.to_string(),
+            "clipboard image decoding failed"
+        );
     }
 }

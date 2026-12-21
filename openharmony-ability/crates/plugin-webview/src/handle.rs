@@ -10,10 +10,10 @@ use crate::{
     contracts::{
         WebviewAcknowledgement, WebviewAsyncScriptResponse, WebviewAudioMutedRequest,
         WebviewBooleanResponse, WebviewCaptureResponse, WebviewControllerRequest, WebviewCookie,
-        WebviewCookiesResponse, WebviewDocumentOptionsRequest, WebviewPdfConfig,
-        WebviewPickColorResponse, WebviewPointerEventsRequest, WebviewPrintRequest,
-        WebviewPrintResponse, WebviewRestoreStateRequest, WebviewScriptRequest,
-        WebviewScriptResponse, WebviewSetBoundsRequest, WebviewStateResponse,
+        WebviewCookiesResponse, WebviewDebuggingAccessRequest, WebviewDocumentOptionsRequest,
+        WebviewPdfConfig, WebviewPickColorResponse, WebviewPointerEventsRequest,
+        WebviewPrintRequest, WebviewPrintResponse, WebviewRestoreStateRequest,
+        WebviewScriptRequest, WebviewScriptResponse, WebviewSetBoundsRequest, WebviewStateResponse,
         WebviewStringResponse, WebviewUserAgentRequest, WebviewViewportRequest,
     },
     cookies,
@@ -234,7 +234,7 @@ impl WebviewHandle {
             .run(move || {
                 session.ensure_active()?;
                 let incognito = session.incognito_for(&id)?;
-                cookies::fetch_cookies_native(&url, incognito, false)
+                cookies::fetch_cookies_for_url_with(&url, incognito, cookies::fetch_cookies_native)
             })
             .await?
     }
@@ -366,14 +366,16 @@ impl WebviewHandle {
 
     /// Toggles process-global `WebviewController.setWebDebuggingAccess`.
     pub async fn set_web_debugging_access(&self, enabled: bool) -> Result<()> {
-        self.acknowledge(
-            "set-web-debugging-access",
-            WebviewControllerRequest {
-                visible: Some(enabled),
-                ..self.controller_request()
-            },
-        )
-        .await
+        self.client
+            .call::<_, WebviewAcknowledgement>(
+                "set-web-debugging-access",
+                WebviewDebuggingAccessRequest {
+                    id: self.id.clone(),
+                    enabled,
+                },
+            )
+            .await?
+            .ensure()
     }
 
     /// Generates a PDF from the currently loaded page and writes it to `path`.

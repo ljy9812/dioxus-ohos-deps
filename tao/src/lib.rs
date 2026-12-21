@@ -176,6 +176,8 @@ pub mod event_loop;
 mod icon;
 pub mod keyboard;
 pub mod monitor;
+#[cfg(any(target_env = "ohos", test))]
+mod ohos_pure;
 mod platform_impl;
 
 pub mod window;

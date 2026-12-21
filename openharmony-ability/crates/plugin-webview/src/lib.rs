@@ -34,9 +34,9 @@ pub use contracts::{
     WebviewAudioMutedRequest, WebviewAudioStateEvent, WebviewBooleanResponse,
     WebviewCallbackOptions, WebviewCaptureResponse, WebviewControllerEvent,
     WebviewControllerRequest, WebviewCookie, WebviewCookiesResponse, WebviewCreateRequest,
-    WebviewCreateResponse, WebviewDefaultStoreRequest, WebviewDocumentOptionsRequest,
-    WebviewDownloadEndEvent, WebviewDownloadStartRequest, WebviewDownloadStartResponse,
-    WebviewDragEvent, WebviewDropEvent, WebviewEngineLifecycleEvent,
+    WebviewCreateResponse, WebviewDebuggingAccessRequest, WebviewDefaultStoreRequest,
+    WebviewDocumentOptionsRequest, WebviewDownloadEndEvent, WebviewDownloadStartRequest,
+    WebviewDownloadStartResponse, WebviewDragEvent, WebviewDropEvent, WebviewEngineLifecycleEvent,
     WebviewEngineLifecycleResponse, WebviewEventAcknowledgement, WebviewFullScreenChangeEvent,
     WebviewHttpAuthRequestEvent, WebviewHttpsInterceptRequest, WebviewHttpsInterceptResponse,
     WebviewInitializationScript, WebviewLoadErrorEvent, WebviewNavigationRequest,
@@ -409,6 +409,20 @@ mod tests {
     }
 
     #[test]
+    fn check_webview_debugging_access_request_contract() {
+        assert_eq!(
+            WebviewDebuggingAccessRequest::TYPE_NAME,
+            "ohos.webview.DebuggingAccessRequest"
+        );
+        let request = WebviewDebuggingAccessRequest {
+            id: "page".into(),
+            enabled: true,
+        };
+        assert_eq!(request.id, "page");
+        assert!(request.enabled);
+    }
+
+    #[test]
     fn webview_actions_have_stable_named_napi_contracts() {
         macro_rules! check {
             ($ty:ty, $suffix:literal) => {
@@ -456,6 +470,7 @@ mod tests {
         check!(WebviewStateResponse, "StateBytesResponse");
         check!(WebviewRestoreStateRequest, "RestoreStateBytesRequest");
         check!(WebviewAudioMutedRequest, "AudioMutedRequest");
+        check!(WebviewDebuggingAccessRequest, "DebuggingAccessRequest");
         check!(WebviewLoadErrorEvent, "LoadErrorEvent");
         check!(NativeWebviewKeyEvent, "NativeKeyEvent");
         check!(WebviewAudioStateEvent, "AudioStateEvent");

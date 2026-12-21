@@ -86,10 +86,24 @@ impl ResourceBridgePlugin {
     }
 
     pub fn resource_manager(&self) -> Option<ResourceManager> {
+        match self.resource_manager_result() {
+            Ok(manager) => manager,
+            Err(error) => {
+                openharmony_ability::warn!(
+                    "[ohos.resource] {}; ignoring cached resource manager",
+                    error
+                );
+                None
+            }
+        }
+    }
+
+    /// Reads the cached resource manager, reporting a poisoned lock as an error.
+    pub fn resource_manager_result(&self) -> Result<Option<ResourceManager>> {
         self.resource_manager
             .read()
-            .ok()
-            .and_then(|guard| guard.as_ref().cloned())
+            .map(|guard| guard.as_ref().cloned())
+            .map_err(|_| Error::from_reason("native resource manager lock poisoned"))
     }
 
     fn replace_resource_manager(&self, resource_manager: Option<ResourceManager>) -> Result<()> {
@@ -241,5 +255,21 @@ mod tests {
             .registered_plugin::<ResourceBridgePlugin>()
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn resource_manager_poison_is_error() {
+        use std::sync::Arc;
+
+        let plugin = Arc::new(ResourceBridgePlugin::new());
+        let poisoner = Arc::clone(&plugin);
+        let joined = std::thread::spawn(move || {
+            let _guard = poisoner.resource_manager.write().unwrap();
+            panic!("poison resource manager lock");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(plugin.resource_manager_result().is_err());
+        assert!(plugin.resource_manager().is_none());
     }
 }

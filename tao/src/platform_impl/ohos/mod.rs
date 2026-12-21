@@ -59,10 +59,10 @@ mod monitor;
 mod window;
 
 pub use event_loop::{DeviceId, EventLoop, EventLoopProxy, EventLoopWindowTarget, KeyEventExtra};
+pub use keycodes::{keycode_from_scancode, keycode_to_scancode};
 pub use monitor::{MonitorHandle, VideoMode};
 pub use window::{
-  drain_destroy_failures, keycode_from_scancode, keycode_to_scancode, OHOSWindowKind, OsError,
-  PlatformSpecificWindowBuilderAttributes,
+  drain_destroy_failures, OHOSWindowKind, OsError, PlatformSpecificWindowBuilderAttributes,
 };
 
 pub(crate) use event_loop::PlatformSpecificEventLoopAttributes;

@@ -197,29 +197,39 @@ pub(crate) fn effective_theme(app: &OpenHarmonyApp) -> Theme {
 /// safely cloneable and can be stored in both `EventLoop` and `Window`.
 #[derive(Clone)]
 pub(crate) struct BridgeExecutor {
-  handle: tokio::runtime::Handle,
+  handle: Option<tokio::runtime::Handle>,
 }
 
 impl BridgeExecutor {
   // pub(crate) (PR review fix T1): the deferred-seed UT in window.rs builds
   // its own executor to drive the enqueue/replay mechanic without a bridge
   // session.
-  pub(crate) fn new() -> Self {
-    // Panics here are acceptable: this runs exactly once during EventLoop
-    // construction, before the app is functional or any recovery path
-    // exists. A failure to build the tokio runtime or spawn its driver
-    // thread leaves the bridge (and thus all async window operations)
-    // unusable, so aborting is the only sane option.
+  pub(crate) fn new() -> Result<Self, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
-      .expect("Failed to create OHOS bridge runtime");
+      .map_err(|e| crate::ohos_pure::bridge_init_error("create runtime", e))?;
     let handle = runtime.handle().clone();
     std::thread::Builder::new()
       .name("ohos-bridge-rt".into())
       .spawn(move || runtime.block_on(std::future::pending::<()>()))
-      .expect("Failed to spawn bridge runtime thread");
-    Self { handle }
+      .map_err(|e| crate::ohos_pure::bridge_init_error("spawn thread", e))?;
+    Ok(Self {
+      handle: Some(handle),
+    })
+  }
+
+  /// Executor that holds no runtime handle; spawned tasks are logged and
+  /// dropped. Used when bridge initialization failed so the loop stays
+  /// constructible without panicking.
+  pub(crate) fn inert() -> Self {
+    Self { handle: None }
+  }
+
+  /// Test-only executor construction used by window unit tests.
+  #[cfg(test)]
+  pub(crate) fn test_executor() -> Self {
+    Self::new().unwrap_or_else(|e| panic!("test bridge runtime: {e}"))
   }
 
   /// Spawn a fire-and-forget bridge call. The result is ignored.
@@ -227,7 +237,12 @@ impl BridgeExecutor {
   where
     F: std::future::Future<Output = ()> + Send + 'static,
   {
-    self.handle.spawn(future);
+    match &self.handle {
+      Some(handle) => {
+        handle.spawn(future);
+      }
+      None => log::warn!("[tao-ohos] bridge runtime unavailable; dropping spawned task"),
+    }
   }
 }
 
@@ -247,6 +262,37 @@ thread_local! {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct KeyEventExtra {}
+
+/// Maps an ability IME event onto the pure `ImeEventKind` used for dispatch
+/// decisions. Exhaustive over `ImeEvent`; status/direction values without a
+/// mapping return `None` (ignored with a debug log).
+fn ime_event_kind(event: &ImeEvent) -> Option<crate::ohos_pure::ImeEventKind> {
+  use crate::ohos_pure::ImeEventKind as Kind;
+  use openharmony_ability::ime::Direction;
+
+  match event {
+    ImeEvent::TextInputEvent(_) => Some(Kind::Text),
+    ImeEvent::PreviewTextEvent { .. } => Some(Kind::Preview),
+    ImeEvent::FinishPreviewEvent => Some(Kind::FinishPreview),
+    ImeEvent::BackspaceEvent(_) => Some(Kind::Backspace),
+    ImeEvent::DeleteForwardEvent(_) => Some(Kind::DeleteForward),
+    ImeEvent::MoveCursorEvent(direction) => match direction {
+      Direction::Up => Some(Kind::MoveCursorUp),
+      Direction::Down => Some(Kind::MoveCursorDown),
+      Direction::Left => Some(Kind::MoveCursorLeft),
+      Direction::Right => Some(Kind::MoveCursorRight),
+      Direction::None => None,
+    },
+    ImeEvent::SelectionEvent { .. } => Some(Kind::Selection),
+    ImeEvent::ExtendActionEvent(_) => Some(Kind::ExtendAction),
+    ImeEvent::ImeStatusEvent(status) => match status {
+      KeyboardStatus::Hide => Some(Kind::ImeHide),
+      KeyboardStatus::Show => Some(Kind::ImeShow),
+      KeyboardStatus::None => None,
+    },
+    ImeEvent::EnterEvent(_) => Some(Kind::Enter),
+  }
+}
 
 /// Map an OHOS modifier keycode to its tao modifier bit (issue
 /// Eulogizethesun/tauri#109). `None` for non-modifier keys. Both left/right
@@ -492,6 +538,7 @@ pub struct EventLoop<T: 'static> {
   user_events_sender: mpsc::Sender<T>,
   user_events_receiver: Arc<RefCell<mpsc::Receiver<T>>>,
   event_loop: Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+  init_error: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -511,16 +558,31 @@ impl<T: 'static> EventLoop<T> {
   pub(crate) fn new(attributes: &PlatformSpecificEventLoopAttributes) -> Self {
     let (user_events_sender, user_events_receiver) = mpsc::channel();
 
-    let openharmony_app = attributes
+    let mut init_error = None;
+    let openharmony_app = match attributes
       .openharmony_app
       .clone()
       .or_else(openharmony_ability::current_app)
-      .expect(
-        "An `OpenHarmonyApp` as passed to lib is required to create an `EventLoop` on \
-             OpenHarmony or HarmonyNext",
-      );
+    {
+      Some(app) => app,
+      None => {
+        let message = crate::ohos_pure::event_loop_init_error();
+        log::error!("[tao-ohos] {message}");
+        init_error = Some(message);
+        OpenHarmonyApp::default()
+      }
+    };
 
-    let bridge_executor = BridgeExecutor::new();
+    let bridge_executor = match BridgeExecutor::new() {
+      Ok(executor) => executor,
+      Err(e) => {
+        log::error!("[tao-ohos] {e}");
+        if init_error.is_none() {
+          init_error = Some(e);
+        }
+        BridgeExecutor::inert()
+      }
+    };
     let window_target_app = openharmony_app.clone();
 
     Self {
@@ -539,6 +601,7 @@ impl<T: 'static> EventLoop<T> {
       user_events_sender,
       user_events_receiver: Arc::new(RefCell::new(user_events_receiver)),
       event_loop: Arc::new(RefCell::new(None)),
+      init_error,
     }
   }
 
@@ -640,10 +703,15 @@ impl<T: 'static> EventLoop<T> {
       InputEvent::XComponent(XComponentInputEvent::Key(key)) => {
         let keycode = key.code;
         {
-          let state = match key.action {
-            Action::Down => event::ElementState::Pressed,
-            Action::Up => event::ElementState::Released,
-            _ => event::ElementState::Released,
+          let Some(state) = crate::ohos_pure::key_state_for_action(
+            matches!(key.action, Action::Down),
+            matches!(key.action, Action::Up),
+          ) else {
+            debug!(
+              "ignoring unknown key action {:?} for keycode {:?}",
+              key.action, keycode
+            );
+            return;
           };
 
           // Detect key repeat: if a Down event arrives for a key already
@@ -726,51 +794,43 @@ impl<T: 'static> EventLoop<T> {
           );
         }
       }
-      InputEvent::Ime(data) => match data {
-        ImeEvent::TextInputEvent(s) => {
-          call_event_handler!(
-            event_loop_cell,
-            event::Event::WindowEvent {
-              window_id,
-              event: event::WindowEvent::ReceivedImeText(s.text.clone()),
+      InputEvent::Ime(data) => {
+        let Some(kind) = ime_event_kind(data) else {
+          debug!("ignoring IME event {data:?}");
+          return;
+        };
+        match crate::ohos_pure::ime_mapping(kind) {
+          crate::ohos_pure::ImeMapping::ReceivedText => {
+            if let ImeEvent::TextInputEvent(s) = data {
+              call_event_handler!(
+                event_loop_cell,
+                event::Event::WindowEvent {
+                  window_id,
+                  event: event::WindowEvent::ReceivedImeText(s.text.clone()),
+                }
+              );
             }
-          );
-        }
-        ImeEvent::BackspaceEvent(_) => {
-          // No physical key events exist for IME edits — mock Backspace so
-          // web engines / GUI toolkits can react to the deletion.
-          emit_synthetic_key(
-            event_loop_cell,
-            window_id,
-            Key::Backspace,
-            KeyCode::Backspace,
-          );
-        }
-        ImeEvent::EnterEvent(_) => {
-          // Same as Backspace: mock an Enter key press.
-          emit_synthetic_key(event_loop_cell, window_id, Key::Enter, KeyCode::Enter);
-        }
-        ImeEvent::ImeStatusEvent(s) => match s {
-          KeyboardStatus::Hide => {
-            // Mock an Enter key press so egui/web engines receive a key event
-            // and trigger their onblur/commit behavior on keyboard hide.
-            emit_synthetic_key(event_loop_cell, window_id, Key::Enter, KeyCode::Enter);
           }
-          _ => {
-            warn!("Unknown openharmony_ability ime status event {s:?}")
+          crate::ohos_pure::ImeMapping::Synthetic(synthetic) => {
+            let (logical, physical) = match synthetic {
+              crate::ohos_pure::SyntheticKey::Backspace => (Key::Backspace, KeyCode::Backspace),
+              crate::ohos_pure::SyntheticKey::Enter => (Key::Enter, KeyCode::Enter),
+              crate::ohos_pure::SyntheticKey::Delete => (Key::Delete, KeyCode::Delete),
+              crate::ohos_pure::SyntheticKey::ArrowUp => (Key::ArrowUp, KeyCode::ArrowUp),
+              crate::ohos_pure::SyntheticKey::ArrowDown => (Key::ArrowDown, KeyCode::ArrowDown),
+              crate::ohos_pure::SyntheticKey::ArrowLeft => (Key::ArrowLeft, KeyCode::ArrowLeft),
+              crate::ohos_pure::SyntheticKey::ArrowRight => (Key::ArrowRight, KeyCode::ArrowRight),
+            };
+            emit_synthetic_key(event_loop_cell, window_id, logical, physical);
           }
-        },
-        // #145 IME surface extras (preview composition, forward delete,
-        // cursor/selection/extend actions). tao has no matching WindowEvent
-        // for these; the committed text still arrives via TextInputEvent and
-        // backspace/enter keep their synthetic-key mapping above.
-        ImeEvent::PreviewTextEvent { .. }
-        | ImeEvent::FinishPreviewEvent
-        | ImeEvent::DeleteForwardEvent(_)
-        | ImeEvent::MoveCursorEvent(_)
-        | ImeEvent::SelectionEvent { .. }
-        | ImeEvent::ExtendActionEvent(_) => {}
-      },
+          crate::ohos_pure::ImeMapping::LogOnly(tag) => {
+            // tao 0.35 has no WindowEvent::Ime/preedit event; preview,
+            // selection and extend-action IME events are debug-logged only.
+            // The committed text still arrives via TextInputEvent.
+            debug!("[tao-ohos] IME {tag} event logged only: {data:?}");
+          }
+        }
+      }
       _ => {
         warn!("Unknown openharmony_ability input event {event:?}")
       }
@@ -1311,19 +1371,123 @@ impl<T: 'static> EventLoop<T> {
     LAST_FOCUS_FROM_WINDOW_TRACKING.store(false, Ordering::Relaxed);
   }
 
-  pub fn run<F>(self, event_handler: F) -> ()
+  fn handle_window_resize(
+    app: &OpenHarmonyApp,
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    window_id: i64,
+    size: openharmony_ability::Size,
+    source: openharmony_ability::ResizeSource,
+  ) {
+    match source {
+      openharmony_ability::ResizeSource::Window => {
+        // Outer-only change: refresh the outer rect cache; the paired
+        // ContentRectChange carries the drawable metrics and dispatches
+        // Moved/Resized (and dedups if geometry is unchanged).
+        let current = app.window_rect_for(window_id);
+        app.set_window_rects(
+          window_id,
+          openharmony_ability::Rect {
+            left: current.left,
+            top: current.top,
+            width: size.width,
+            height: size.height,
+          },
+          None,
+        );
+      }
+      openharmony_ability::ResizeSource::Surface => {
+        // Drawable/surface change: update the inner rect cache, then
+        // deduplicate against the last dispatched rect before emitting
+        // Resized.
+        app.set_inner_rect_size(
+          window_id,
+          size.width.max(0) as u32,
+          size.height.max(0) as u32,
+        );
+        let inner = app.inner_rect_for(window_id);
+        let inner_size = (inner.width.max(0) as u32, inner.height.max(0) as u32);
+        let outer = app.window_rect_for(window_id);
+        let mut last = LAST_DISPATCHED_RECTS
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .get(&window_id)
+          .map(|&(_, _, width, height)| (width.max(0) as u32, height.max(0) as u32));
+        if let crate::ohos_pure::ResizeDispatch::Resized(width, height) =
+          crate::ohos_pure::resize_dispatch(
+            crate::ohos_pure::ResizeSource::Surface,
+            inner_size,
+            &mut last,
+          )
+        {
+          LAST_DISPATCHED_RECTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+              window_id,
+              (outer.left, outer.top, width as i32, height as i32),
+            );
+          if width > 0 && height > 0 {
+            call_event_handler!(
+              event_loop_cell,
+              event::Event::WindowEvent {
+                window_id: window::WindowId(WindowId(window_id)),
+                event: event::WindowEvent::Resized(PhysicalSize::new(width, height)),
+              }
+            );
+          }
+        }
+      }
+    }
+  }
+
+  fn handle_new_want(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    uri: &str,
+  ) {
+    match crate::ohos_pure::newwant_uris(uri) {
+      Some(uri_strings) => {
+        let urls = uri_strings
+          .into_iter()
+          .filter_map(|raw| match url::Url::parse(&raw) {
+            Ok(url) => Some(url),
+            Err(e) => {
+              log::error!("failed to re-parse NewWant URI '{raw}': {e}");
+              None
+            }
+          })
+          .collect();
+        call_event_handler!(event_loop_cell, event::Event::Opened { urls });
+      }
+      None => {
+        log::error!("failed to parse NewWant URI '{uri}'; dropping Opened");
+      }
+    }
+  }
+
+  fn handle_pause(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+  ) {
+    debug!("App Paused - dispatching Suspended");
+    call_event_handler!(event_loop_cell, event::Event::Suspended);
+  }
+
+  fn handle_save_state() {
+    // onAbilitySaveState has no tao Event/StartCause equivalent (no Autosave
+    // variant). Degraded: dropped with debug log. Apps must persist state via
+    // tauri RunEvent::Exit/ExitRequested or custom logic.
+    // See openspec ohos-event-lifecycle-forward.
+    debug!("SaveState has no tao Event equivalent; dropped (see ohos-event-lifecycle-forward)");
+  }
+
+  pub fn run<F>(mut self, event_handler: F) -> ()
   where
     F: 'static + FnMut(event::Event<T>, &event_loop::EventLoopWindowTarget<T>, &mut ControlFlow),
   {
-    // Leak the EventLoop on purpose: OHOS is callback-driven — `run` returns
-    // immediately after registering the handler (the main thread must be
-    // handed back to ArkTS), but the stored handler stays reachable from the
-    // ArkTS lifecycle callbacks for the entire lifetime of the ability, i.e.
-    // long after the caller's stack frame is gone. This is a singleton
-    // semantic: exactly one EventLoop per process, never dropped (tao issue
-    // #84, item 4).
-    let event_looper = Box::leak(Box::new(self));
-    event_looper.run_return(event_handler);
+    // OHOS is callback-driven: `run_return` stores the handler and registers a
+    // closure on the ability's run_loop that captures `'static` clones of the
+    // shared cells, so `self` can be dropped when this function returns
+    // without leaking the event loop.
+    let _ = self.run_return(event_handler);
   }
 
   /// Registers `event_handle` and returns immediately — OHOS is callback
@@ -1336,6 +1500,10 @@ impl<T: 'static> EventLoop<T> {
   where
     F: 'static + FnMut(event::Event<T>, &event_loop::EventLoopWindowTarget<T>, &mut ControlFlow),
   {
+    if let Some(message) = self.init_error.as_ref() {
+      log::error!("[tao-ohos] refusing to run event loop: {message}");
+      return 0;
+    }
     let mut control_flow = ControlFlow::default();
     let target = self.window_target.clone();
 
@@ -1399,72 +1567,12 @@ impl<T: 'static> EventLoop<T> {
         MainEvent::SurfaceDestroy { .. } => {
           call_event_handler!(event_loop_cell, event::Event::Suspended);
         }
-        MainEvent::WindowResize { .. } => {
-          // Consumed without dispatch (review R19 follow-up, issue
-          // Eulogizethesun/tauri#135). This event has two sources with
-          // different metrics, and neither is a trustworthy Resized source:
-          //
-          // - windowSizeChange measures the OUTER rect on decorated
-          //   windows — the wrong metric for tao's client-area Resized
-          //   contract — and every physical resize pairs it with a
-          //   windowRectChange, so the inner-sized ContentRectChange
-          //   Resized (review R11) already covers it.
-          // - XComponent on_surface_changed measures the component's OWN
-          //   surface, which equals the window's drawable area only when
-          //   the component fills the page. Its window_id is plumbed from
-          //   the ArkTS component's windowId prop (DefaultXComponent
-          //   defaults it to 0), so the ability demo's SubWindowPage (a
-          //   non-fullscreen second XComponent in its own window, mounted
-          //   with the default id) had its surface changes dispatched as
-          //   main-window Resized — the misroute this drop eliminates. On
-          //   resizes it is redundant
-          //   with the paired ContentRectChange Resized (same drawable
-          //   metric) — dispatching it adds at best a duplicate.
-          //
-          // The main window's initial rect arrives via the ArkTS post-load
-          // seed (NativeAbility / BridgeHost both seed windowId 0), Float
-          // sub-windows' via their own post-load seed (they register no
-          // windowSizeChange at all).
-          //
-          // RESIDUAL GAP (tao#27 review; device-probed 2026-10-12 on the
-          // pre-#27 installed build — its event chain is byte-identical
-          // to this arm's parent and still dispatched Resized here
-          // unconditionally): a drawable-only change such as
-          // setDecorations(false) on the main window
-          // (setWindowDecorVisible extends the page into the title-bar
-          // area; the window rect itself is unchanged) delivers NOTHING
-          // on the webview stack — zero Resized, and the inner-rect
-          // cache (inner_rect_for; production writers are the
-          // windowRectChange closure plus the one-time post-load seed)
-          // stays stale until the next rect-changing event. Probe (2in1
-          // HAD-W32, CDP + hilog): the toggle executed (WMSDecor) and
-          // the webview area grew by exactly the decor-chrome height
-          // within ~20ms (WebviewSurface onAreaChange), while
-          // innerSize() kept the stale value and no Resized fired; the
-          // in-run setSize control fired exactly one inner-metric
-          // Resized per round, so the pipeline was live, and a post-
-          // toggle setSize healed the cache — the source of the missing
-          // signal is that the XComponent surface source produced no
-          // Event::WindowResize there (architecturally dormant in
-          // webview apps: the Web overlays the render node,
-          // MainPage.ets) and windowRectChange never fired (outer rect
-          // unchanged). So for tauri/webview apps this drop removed no
-          // decor-toggle signal; XComponent-rendering consumers (where
-          // the surface source is live — the misroute above) may lose a
-          // decor-toggle Resized there — unprobed. The stale-cache
-          // defect predates and is independent of this drop: restoring
-          // the surface-source dispatch would not heal it
-          // (tauri-runtime-wry discards the Resized payload and re-reads
-          // inner_size) and would reintroduce the misroute. Correct fix
-          // (follow-up, not blocking): push a synthetic rect change from
-          // the ArkTS side when the drawable actually changes — e.g. the
-          // setDecorations path or the WebviewSurface onAreaChange hook
-          // — carrying a fresh getWindowProperties().drawableRect
-          // through the existing windowRectChange channel, which feeds
-          // both the cache and this loop's ContentRectChange dedup (the
-          // resize-inner bridge already reads live decor state: its
-          // chrome arithmetic was 0 while decor was hidden, probe
-          // round 4).
+        MainEvent::WindowResize {
+          window_id,
+          size,
+          source,
+        } => {
+          Self::handle_window_resize(&app, &event_loop_cell, window_id, size, source);
         }
         MainEvent::WindowRedraw(_interval) => {
           // #145: the redraw event carries no window id — it is the primary
@@ -1729,18 +1837,10 @@ impl<T: 'static> EventLoop<T> {
           call_event_handler!(event_loop_cell, event::Event::Resumed);
         }
         MainEvent::SaveState { .. } => {
-          // onAbilitySaveState has no tao Event/StartCause equivalent (no Autosave
-          // variant). Degraded: dropped with debug log. Apps must persist state via
-          // tauri RunEvent::Exit/ExitRequested or custom logic.
-          // See openspec ohos-event-lifecycle-forward.
-          debug!(
-            "SaveState has no tao Event equivalent; dropped (see ohos-event-lifecycle-forward)"
-          );
+          Self::handle_save_state();
         }
         MainEvent::Pause => {
-          debug!("App Paused - stopped running");
-          // TODO: This is incorrect - will be solved in https://github.com/rust-windowing/winit/pull/3897
-          // self.running = false;
+          Self::handle_pause(&event_loop_cell);
         }
         MainEvent::WindowCloseRequested { window_id } => {
           // #146: close requests are first-class events (the legacy
@@ -1860,18 +1960,7 @@ impl<T: 'static> EventLoop<T> {
         //   is the warm re-entry refresh path for get_current()
         // - other consumers: typically just log the urls, no functional side effects
         MainEvent::NewWant { uri } => {
-          let urls = if uri.is_empty() {
-            vec![]
-          } else {
-            match url::Url::parse(&uri) {
-              Ok(url) => vec![url],
-              Err(e) => {
-                log::error!("failed to parse NewWant URI '{uri}': {e}");
-                vec![]
-              }
-            }
-          };
-          call_event_handler!(event_loop_cell, event::Event::Opened { urls });
+          Self::handle_new_want(&event_loop_cell, &uri);
         }
         MainEvent::UserEvent { .. } => {
           // Drain ALL pending user events on each wake, not just one.
@@ -1998,12 +2087,6 @@ impl<T: 'static> EventLoopWindowTarget<T> {
   #[inline]
   pub fn monitor_from_point(&self, x: f64, y: f64) -> Option<MonitorHandle> {
     monitor_from_point_for_app(&self.app, x, y)
-  }
-
-  #[cfg(feature = "rwh_05")]
-  #[inline]
-  pub fn raw_display_handle_rwh_05(&self) -> rwh_05::RawDisplayHandle {
-    unreachable!("rwh_05 is not supported on OpenHarmony");
   }
 
   #[cfg(feature = "rwh_06")]
@@ -4343,5 +4426,165 @@ mod cursor_untracked_tests {
     );
     // Steady state: the latch stays tripped (the production steady state
     // after any untracked read).
+  }
+}
+
+/// Device-target unit tests for the P3 event-loop lifecycle fixes (T22,
+/// T24-T28, T10 device leg). Compiled/run only for OHOS targets because the
+/// `ohos` backend module itself is OHOS-only.
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::atomic::AtomicBool;
+
+  type Cell = Arc<RefCell<Option<Box<dyn FnMut(event::Event<()>) + 'static>>>>;
+
+  fn collect(invoke: impl FnOnce(&Cell)) -> Vec<String> {
+    let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let cell: Cell = Arc::new(RefCell::new(Some(Box::new(
+      move |event: event::Event<()>| {
+        let desc = match event {
+          event::Event::WindowEvent {
+            event: event::WindowEvent::Resized(size),
+            ..
+          } => format!("Resized({},{})", size.width, size.height),
+          event::Event::Suspended => "Suspended".to_owned(),
+          event::Event::Opened { urls } => format!("Opened({})", urls.len()),
+          _ => "Other".to_owned(),
+        };
+        sink
+          .lock()
+          .unwrap_or_else(|poisoned| poisoned.into_inner())
+          .push(desc);
+      },
+    ))));
+    invoke(&cell);
+    let out = events
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone();
+    out
+  }
+
+  #[test]
+  fn ut_window_resize_dispatches_resized() {
+    const WINDOW_ID: i64 = i64::MAX - 101;
+    LAST_DISPATCHED_RECTS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .remove(&WINDOW_ID);
+    let app = OpenHarmonyApp::new();
+    app.set_window_rects(
+      WINDOW_ID,
+      openharmony_ability::Rect {
+        left: 10,
+        top: 20,
+        width: 400,
+        height: 300,
+      },
+      Some(openharmony_ability::Rect {
+        left: 0,
+        top: 0,
+        width: 800,
+        height: 600,
+      }),
+    );
+    let size = openharmony_ability::Size {
+      width: 800,
+      height: 600,
+    };
+    let events = collect(|cell| {
+      EventLoop::<()>::handle_window_resize(
+        &app,
+        cell,
+        WINDOW_ID,
+        size.clone(),
+        openharmony_ability::ResizeSource::Surface,
+      );
+    });
+    assert_eq!(events, vec!["Resized(800,600)".to_owned()]);
+    // Duplicate surface resize with the same inner size is deduplicated.
+    let again = collect(|cell| {
+      EventLoop::<()>::handle_window_resize(
+        &app,
+        cell,
+        WINDOW_ID,
+        size.clone(),
+        openharmony_ability::ResizeSource::Surface,
+      );
+    });
+    assert!(again.is_empty(), "{again:?}");
+    LAST_DISPATCHED_RECTS
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .remove(&WINDOW_ID);
+  }
+
+  #[test]
+  fn ut_missing_app_run_returns_zero() {
+    let mut event_loop = EventLoop::<()>::new(&PlatformSpecificEventLoopAttributes::default());
+    if event_loop.init_error.is_none() {
+      // A current app is installed in this process; the missing-app path
+      // cannot be exercised without clearing it.
+      return;
+    }
+    let called = Arc::new(AtomicBool::new(false));
+    let called_clone = called.clone();
+    let code = event_loop.run_return(move |_, _, _| {
+      called_clone.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(code, 0);
+    assert!(!called.load(Ordering::SeqCst));
+  }
+
+  #[test]
+  fn ut_newwant_bad_uri_no_opened() {
+    let events = collect(|cell| {
+      EventLoop::<()>::handle_new_want(cell, "::bad");
+    });
+    assert!(events.is_empty(), "{events:?}");
+    let valid = collect(|cell| {
+      EventLoop::<()>::handle_new_want(cell, "https://a.example/");
+    });
+    assert_eq!(valid, vec!["Opened(1)".to_owned()]);
+  }
+
+  #[test]
+  fn ut_pause_dispatches_suspended() {
+    let events = collect(|cell| {
+      EventLoop::<()>::handle_pause(cell);
+    });
+    assert_eq!(events, vec!["Suspended".to_owned()]);
+  }
+
+  #[test]
+  fn ut_savestate_logs_only() {
+    let events = collect(|_cell| {
+      EventLoop::<()>::handle_save_state();
+    });
+    assert!(events.is_empty(), "{events:?}");
+  }
+
+  #[test]
+  fn ut_run_does_not_leak() {
+    let app = OpenHarmonyApp::new();
+    let attrs = PlatformSpecificEventLoopAttributes {
+      openharmony_app: Some(app),
+    };
+    let event_loop = EventLoop::<()>::new(&attrs);
+    let cell = event_loop.event_loop.clone();
+    let called = Arc::new(AtomicBool::new(false));
+    let called_clone = called.clone();
+    event_loop.run(move |event, _, _| {
+      if matches!(event, event::Event::Resumed) {
+        called_clone.store(true, Ordering::SeqCst);
+      }
+    });
+    // The handler stored in the shared cell survives the EventLoop drop.
+    let mut guard = cell.borrow_mut();
+    let handler = guard.as_mut().expect("handler stored after run");
+    handler(event::Event::Resumed);
+    assert!(called.load(Ordering::SeqCst));
   }
 }

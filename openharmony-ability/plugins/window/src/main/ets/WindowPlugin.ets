@@ -84,6 +84,7 @@ import {
   parseTitleRequest,
   parseTopmostRequest,
   parseTouchableRequest,
+  parseUserAttentionRequest,
   parseWindowIdRequest,
   parseWindowPrivacyRequest,
 } from "./WindowContracts";
@@ -626,10 +627,10 @@ export class WindowPlugin extends AsyncPluginBase {
     }
 
     if (action === "request-user-attention") {
-      const request = parseWindowIdRequest(payload);
+      const request = parseUserAttentionRequest(payload);
       await this.resolveTargetWindow(request.windowId, context);
       this.assertCallActive(context);
-      requestUserAttention(request.windowId, context);
+      requestUserAttention(request.windowId, context, request.kind);
       return this.ack(true);
     }
 

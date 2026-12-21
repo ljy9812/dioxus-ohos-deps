@@ -26,6 +26,7 @@ use crate::{
     OpenHarmonyWaker, Rect, TouchInputDelivery,
 };
 
+pub(crate) use geometry::resolve_resize_window_id;
 pub(crate) use session::ActiveBridgeSession;
 pub(crate) use surfaces::{RenderSurface, UiRenderSurface};
 
@@ -367,6 +368,8 @@ pub struct OpenHarmonyApp {
     pub(crate) main_thread_endpoint: Arc<UiThreadState<Option<MainThreadBridgeEndpoint>>>,
     pub(crate) bridge_plugins: Arc<BridgePluginRegistry>,
     pub(crate) cursor_tracker: Arc<crate::cursor::CursorTracker>,
+    /// Last `show_keyboard_for` failure message, cleared on the next success.
+    pub(crate) last_keyboard_error: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "window")]
     pub(crate) window_creation: Arc<crate::window::WindowCreationRegistry>,
 }
@@ -434,6 +437,7 @@ impl OpenHarmonyApp {
             main_thread_endpoint: Arc::new(UiThreadState::new_for_thread(main_thread_id, None)),
             bridge_plugins: Arc::new(BridgePluginRegistry::default()),
             cursor_tracker: Arc::new(crate::cursor::CursorTracker::new()),
+            last_keyboard_error: Arc::new(Mutex::new(None)),
             #[cfg(feature = "window")]
             window_creation: Arc::new(crate::window::WindowCreationRegistry::new()),
         };

@@ -13,6 +13,12 @@ use crate::{AvoidArea, AvoidAreaType, Rect};
 
 use super::{OpenHarmonyApp, OpenHarmonyAppInner};
 
+/// Resolves the window id a render-surface resize belongs to: the surface's
+/// registered window id when known, otherwise the id carried by the callback.
+pub(crate) fn resolve_resize_window_id(owner_window_id: i64, registered: Option<i64>) -> i64 {
+    registered.unwrap_or(owner_window_id)
+}
+
 impl OpenHarmonyAppInner {
     pub fn content_rect(&self) -> Rect {
         self.content_rect_for(0)
@@ -21,10 +27,37 @@ impl OpenHarmonyAppInner {
     /// Per-window outer-rect lookup. Returns `Rect::default()` before the first
     /// `windowRectChange` callback fires.
     pub fn window_rect_for(&self, window_id: i64) -> Rect {
-        self.window_rects
+        self.try_window_rect_for(window_id).unwrap_or_default()
+    }
+
+    /// Per-window outer-rect lookup without the default fallback.
+    pub(crate) fn try_window_rect_for(&self, window_id: i64) -> Option<Rect> {
+        self.window_rects.get(&window_id).copied()
+    }
+
+    /// Per-window content-rect lookup without the default fallback.
+    pub(crate) fn try_content_rect_for(&self, window_id: i64) -> Option<Rect> {
+        self.surfaces.get(&window_id).map(|surface| surface.rect)
+    }
+
+    /// Updates only the drawable width/height for `window_id`, preserving the
+    /// window-relative drawable offset (or `(0, 0)` when no snapshot exists).
+    pub(crate) fn set_inner_rect_size(&mut self, window_id: i64, width: u32, height: u32) {
+        let (left, top) = self
+            .inner_rects
             .get(&window_id)
-            .copied()
-            .unwrap_or_default()
+            .map_or((0, 0), |rect| (rect.left, rect.top));
+        let width = i32::try_from(width).unwrap_or(i32::MAX);
+        let height = i32::try_from(height).unwrap_or(i32::MAX);
+        self.inner_rects.insert(
+            window_id,
+            Rect {
+                left,
+                top,
+                width,
+                height,
+            },
+        );
     }
 
     /// Per-window outer-rect setter.
@@ -145,10 +178,7 @@ impl OpenHarmonyAppInner {
     }
 
     pub fn content_rect_for(&self, window_id: i64) -> Rect {
-        self.surfaces
-            .get(&window_id)
-            .map(|surface| surface.rect)
-            .unwrap_or_default()
+        self.try_content_rect_for(window_id).unwrap_or_default()
     }
 
     pub fn scale(&self) -> f32 {
@@ -262,6 +292,15 @@ impl OpenHarmonyApp {
             .set_window_rects(window_id, outer, drawable);
     }
 
+    /// Updates only the drawable width/height for `window_id`, preserving its
+    /// window-relative drawable offset and leaving the outer rect untouched.
+    pub fn set_inner_rect_size(&self, window_id: i64, width: u32, height: u32) -> bool {
+        self.inner
+            .write()
+            .map(|mut inner| inner.set_inner_rect_size(window_id, width, height))
+            .is_ok()
+    }
+
     /// Last known cursor position in global physical `px`.
     pub fn cursor_position(&self) -> std::result::Result<(f64, f64), crate::CursorUntracked> {
         #[cfg(feature = "api-20")]
@@ -342,8 +381,9 @@ impl OpenHarmonyApp {
 
 #[cfg(test)]
 mod tests {
-    use super::OpenHarmonyAppInner;
-    use crate::{AvoidArea, AvoidAreaType, Rect};
+    use super::{resolve_resize_window_id, OpenHarmonyAppInner};
+    use crate::event::ResizeSource;
+    use crate::{AvoidArea, AvoidAreaType, Event, Rect, Size};
 
     #[test]
     fn avoid_areas_are_isolated_by_window_id() {
@@ -525,5 +565,160 @@ mod tests {
         assert!(inner.avoid_area_for(5, AvoidAreaType::Keyboard).is_none());
         assert!(inner.window_rects.contains_key(&0));
         assert!(inner.inner_rects.contains_key(&0));
+    }
+
+    #[test]
+    fn try_window_rect_returns_none_for_unknown_window() {
+        let mut inner = OpenHarmonyAppInner::new();
+        assert!(inner.try_window_rect_for(9).is_none());
+        assert!(inner.try_content_rect_for(9).is_none());
+        assert_eq!(inner.window_rect_for(9), Rect::default());
+        assert_eq!(inner.content_rect_for(9), Rect::default());
+
+        let outer = Rect {
+            top: 12,
+            left: 34,
+            width: 560,
+            height: 780,
+        };
+        let content = Rect {
+            top: 20,
+            left: 40,
+            width: 500,
+            height: 700,
+        };
+        inner.set_window_rects(9, outer, None);
+        inner.claim_render_for(9, "owner").unwrap();
+        inner.surfaces.get_mut(&9).unwrap().rect = content;
+
+        assert_eq!(inner.try_window_rect_for(9), Some(outer));
+        assert_eq!(inner.try_window_rect_for(9), Some(inner.window_rect_for(9)));
+        assert_eq!(inner.try_content_rect_for(9), Some(content));
+        assert_eq!(
+            inner.try_content_rect_for(9),
+            Some(inner.content_rect_for(9))
+        );
+    }
+
+    #[test]
+    fn inner_rect_size_update_preserves_drawable_offset() {
+        let mut inner = OpenHarmonyAppInner::new();
+        inner.set_window_rects(
+            4,
+            Rect {
+                left: 100,
+                top: 200,
+                width: 400,
+                height: 300,
+            },
+            Some(Rect {
+                left: 10,
+                top: 20,
+                width: 300,
+                height: 250,
+            }),
+        );
+
+        inner.set_inner_rect_size(4, 320, 260);
+        assert_eq!(
+            inner.inner_rects.get(&4),
+            Some(&Rect {
+                left: 10,
+                top: 20,
+                width: 320,
+                height: 260,
+            })
+        );
+        assert_eq!(
+            inner.inner_rect_for(4),
+            Rect {
+                left: 110,
+                top: 220,
+                width: 320,
+                height: 260,
+            }
+        );
+        assert_eq!(
+            inner.window_rect_for(4),
+            Rect {
+                left: 100,
+                top: 200,
+                width: 400,
+                height: 300,
+            }
+        );
+
+        inner.set_inner_rect_size(5, 320, 260);
+        assert_eq!(
+            inner.inner_rects.get(&5),
+            Some(&Rect {
+                left: 0,
+                top: 0,
+                width: 320,
+                height: 260,
+            })
+        );
+    }
+
+    #[test]
+    fn app_set_inner_rect_size_wrapper_updates_inner_rect() {
+        let app = crate::OpenHarmonyApp::new();
+        app.set_window_rects(
+            7,
+            Rect {
+                left: 100,
+                top: 200,
+                width: 400,
+                height: 300,
+            },
+            Some(Rect {
+                left: 10,
+                top: 20,
+                width: 300,
+                height: 250,
+            }),
+        );
+        assert!(app.set_inner_rect_size(7, 320, 260));
+        assert_eq!(
+            app.inner_rect_for(7),
+            Rect {
+                left: 110,
+                top: 220,
+                width: 320,
+                height: 260,
+            }
+        );
+    }
+
+    #[test]
+    fn surface_resize_uses_registered_window_id() {
+        assert_eq!(resolve_resize_window_id(0, Some(7)), 7);
+        assert_eq!(resolve_resize_window_id(7, None), 7);
+    }
+
+    #[test]
+    fn window_resize_event_carries_source() {
+        let size = Size {
+            width: 800,
+            height: 600,
+        };
+        let from_window = Event::WindowResize {
+            window_id: 7,
+            size: size.clone(),
+            source: ResizeSource::Window,
+        };
+        let from_surface = Event::WindowResize {
+            window_id: 7,
+            size,
+            source: ResizeSource::Surface,
+        };
+        match (from_window, from_surface) {
+            (Event::WindowResize { source: a, .. }, Event::WindowResize { source: b, .. }) => {
+                assert_eq!(a, ResizeSource::Window);
+                assert_eq!(b, ResizeSource::Surface);
+                assert_ne!(a, b);
+            }
+            _ => panic!("expected WindowResize events"),
+        }
     }
 }

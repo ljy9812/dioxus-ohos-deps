@@ -387,6 +387,9 @@ pub struct WebviewHttpsInterceptRequest {
     pub method: Option<String>,
     pub header_names: Option<Vec<String>>,
     pub header_values: Option<Vec<String>>,
+    /// Request body bytes read from `http_body_stream()`; `None` when ArkWeb
+    /// supplied no body stream.
+    pub body: Option<Vec<u8>>,
 }
 
 /// Synchronous https intercept response consumed in-process by the native scheme handler.
@@ -899,13 +902,21 @@ impl_bridge_napi_type!(WebviewDropEvent, "ohos.webview.DropEvent");
 
 /// Request delivered when ArkWeb asks to open a new window.
 #[napi(object)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct WebviewNewWindowRequest {
     pub id: String,
     pub native_tag: String,
     pub target_url: String,
     pub is_alert: bool,
     pub is_user_trigger: bool,
+    /// Optional requested content width in CSS pixels (platform-dependent).
+    pub width: Option<f64>,
+    /// Optional requested content height in CSS pixels (platform-dependent).
+    pub height: Option<f64>,
+    /// Optional requested window x position in CSS pixels (platform-dependent).
+    pub x: Option<f64>,
+    /// Optional requested window y position in CSS pixels (platform-dependent).
+    pub y: Option<f64>,
 }
 impl_bridge_napi_type!(WebviewNewWindowRequest, "ohos.webview.NewWindowRequest");
 
@@ -1066,6 +1077,18 @@ pub struct WebviewAudioMutedRequest {
 }
 impl_bridge_napi_type!(WebviewAudioMutedRequest, "ohos.webview.AudioMutedRequest");
 
+/// Toggles process-global ArkWeb debugging access for the addressed controller.
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct WebviewDebuggingAccessRequest {
+    pub id: String,
+    pub enabled: bool,
+}
+impl_bridge_napi_type!(
+    WebviewDebuggingAccessRequest,
+    "ohos.webview.DebuggingAccessRequest"
+);
+
 #[napi(object)]
 #[derive(Clone, Debug)]
 /// Multi-purpose controller request; each action reads only the fields it needs.
@@ -1137,3 +1160,18 @@ impl_bridge_napi_type!(
     WebviewSyncGetUrlResponse,
     "ohos.webview-sync.UrlGetResponse"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_intercept_request_contract_has_body_field() {
+        let request = WebviewHttpsInterceptRequest {
+            body: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        assert_eq!(request.body, Some(vec![1, 2, 3]));
+        assert_eq!(WebviewHttpsInterceptRequest::default().body, None);
+    }
+}

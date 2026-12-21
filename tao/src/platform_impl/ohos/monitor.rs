@@ -61,12 +61,11 @@ impl MonitorHandle {
   }
 
   pub fn name(&self) -> Option<String> {
-    Some(
-      self
-        .snapshot()
-        .map(|display| display.name)
-        .unwrap_or_else(|| "OpenHarmony Device".to_owned()),
-    )
+    let snapshot_name = self.snapshot().map(|display| display.name);
+    Some(crate::ohos_pure::display_name_or_fallback(
+      self.display_id,
+      snapshot_name.as_deref(),
+    ))
   }
 
   pub fn size(&self) -> PhysicalSize<u32> {
@@ -86,7 +85,9 @@ impl MonitorHandle {
     }
     if self.display_id == default_display() {
       let size = self.app.content_rect();
-      return PhysicalSize::new(size.width as _, size.height as _);
+      let (width, height) =
+        crate::ohos_pure::sanitize_size(size.width.max(0) as u32, size.height.max(0) as u32);
+      return PhysicalSize::new(width, height);
     }
     // Issue Eulogizethesun/tauri#132: a handle whose display has been
     // disconnected (hotplug) serves the DEFAULT display's current size instead
@@ -122,7 +123,9 @@ impl MonitorHandle {
       }
     }
     let size = self.app.content_rect();
-    PhysicalSize::new(size.width as _, size.height as _)
+    let (width, height) =
+      crate::ohos_pure::sanitize_size(size.width.max(0) as u32, size.height.max(0) as u32);
+    PhysicalSize::new(width, height)
   }
 
   pub fn position(&self) -> PhysicalPosition<i32> {
@@ -135,12 +138,13 @@ impl MonitorHandle {
   }
 
   pub fn scale_factor(&self) -> f64 {
-    match self.snapshot() {
-      Some(display) if display.scale > 0.0 => display.scale,
+    let scale = match self.snapshot() {
+      Some(display) if display.scale.is_finite() && display.scale > 0.0 => display.scale,
       // Snapshot missing or unreadable — fall back to the default display's
       // density (pre-#106 behavior).
       _ => self.app.scale() as f64,
-    }
+    };
+    crate::ohos_pure::sanitize_scale(scale)
   }
 
   pub fn video_modes(&self) -> impl Iterator<Item = monitor::VideoMode> {

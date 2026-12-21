@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 
 use super::WebViewAttributes;
@@ -597,6 +597,8 @@ use crate::util::Counter;
 pub type OhosWebviewHandle = WebviewHandle;
 
 static COUNTER: Counter = Counter::new();
+/// Process-level monotonic sequence for print temp PDF file names.
+static PRINT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ─── SendSyncBox: unsafe wrapper for non-Send wry handlers ──────────────────────
 
@@ -624,15 +626,20 @@ unsafe impl<T> Sync for SendSyncBox<T> {}
 /// runs on the main thread — no deadlock.
 #[derive(Clone)]
 pub(crate) struct BridgeExecutor {
-  handle: tokio::runtime::Handle,
+  /// `None` for an inert executor (initialization failed).
+  handle: Option<tokio::runtime::Handle>,
   // Gate F5: the dedicated pump thread is retained so spawn sites can
   // synchronously detect a dead bridge runtime: that thread is the only
   // poller of the futures this executor enqueues.
-  pump_thread: Arc<Mutex<std::thread::JoinHandle<()>>>,
+  pump_thread: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
 }
 
 impl BridgeExecutor {
-  fn new() -> Self {
+  /// Returns the process-shared bridge executor.
+  ///
+  /// The initialization result is cached; a failed initialization keeps
+  /// returning the same error on every later call without re-initializing.
+  fn shared() -> std::result::Result<Self, String> {
     // Shared across all webviews: one background thread + runtime for the whole
     // process, instead of one per webview (each InnerWebView used to spawn its
     // own `ohos-wry-bridge-rt` thread). `BridgeExecutor` is `Clone` and the
@@ -646,33 +653,57 @@ impl BridgeExecutor {
     // assumption that misclassified direct-wry embedders building their first
     // webview on a worker, which was then misrecorded as main forever
     // (issue #145).
-    static SHARED: OnceLock<BridgeExecutor> = OnceLock::new();
-    SHARED.get_or_init(|| Self::new_exclusive()).clone()
+    static SHARED: OnceLock<std::result::Result<BridgeExecutor, String>> = OnceLock::new();
+    crate::ohos_pure::shared_init_result(&SHARED, Self::new_exclusive)
   }
 
-  fn new_exclusive() -> Self {
+  /// Alias for [`Self::shared`] kept for callers that used the old `new()`
+  /// name.
+  #[allow(dead_code)]
+  fn new() -> std::result::Result<Self, String> {
+    Self::shared()
+  }
+
+  fn new_exclusive() -> std::result::Result<Self, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
-      .expect("Failed to create wry bridge runtime");
+      .map_err(|e| crate::ohos_pure::bridge_init_error("create runtime", e))?;
     let handle = runtime.handle().clone();
     let pump_thread = std::thread::Builder::new()
       .name("ohos-wry-bridge-rt".into())
       .spawn(move || runtime.block_on(std::future::pending::<()>()))
-      .expect("Failed to spawn wry bridge runtime thread");
+      .map_err(|e| crate::ohos_pure::bridge_init_error("spawn thread", e))?;
+    Ok(Self {
+      handle: Some(handle),
+      pump_thread: Some(Arc::new(Mutex::new(pump_thread))),
+    })
+  }
+
+  /// Creates an inert executor that drops spawned futures with a warning.
+  /// Used when bridge runtime initialization failed so callers can still
+  /// construct the owning structure and surface the initialization error.
+  #[allow(dead_code)]
+  fn inert() -> Self {
     Self {
-      handle,
-      pump_thread: Arc::new(Mutex::new(pump_thread)),
+      handle: None,
+      pump_thread: None,
     }
   }
 
   /// Gate F5: synchronous liveness probe for the bridge runtime. The pump
   /// thread is the only poller of spawned futures; once it has terminated
   /// (panic or return), every future enqueued from then on is never polled.
+  /// An inert executor reports `false`.
   /// `JoinHandle::is_finished` is a snapshot: a thread that dies right after
   /// this check is the disclosed residual gap (see `open_devtools`).
   pub(crate) fn pump_thread_alive(&self) -> bool {
-    !self.pump_thread.lock().unwrap().is_finished()
+    self.pump_thread.as_ref().is_some_and(|thread| {
+      !thread
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_finished()
+    })
   }
 
   /// Spawn a fire-and-forget bridge call. The result is ignored.
@@ -723,7 +754,12 @@ impl BridgeExecutor {
   where
     F: std::future::Future<Output = ()> + Send + 'static,
   {
-    self.handle.spawn(future);
+    match &self.handle {
+      Some(handle) => {
+        handle.spawn(future);
+      }
+      None => log::warn!("[wry] bridge runtime is not initialized; dropping spawned task"),
+    }
   }
 }
 
@@ -776,6 +812,11 @@ enum PendingOp {
   /// must be able to clear it without reaching the `InnerWebView` instance.
   #[cfg(any(debug_assertions, feature = "devtools"))]
   SetDevtools(Arc<AtomicBool>),
+  /// Queued `close_devtools` -- `setWebDebuggingAccess(false)` issued while
+  /// create was still pending. Replay clears the carried open-state flag only
+  /// when the platform call succeeds.
+  #[cfg(any(debug_assertions, feature = "devtools"))]
+  ClearDevtools(Arc<AtomicBool>),
 }
 
 /// Review #41: settle window for the orphaned print-temp sweep below, in
@@ -1072,6 +1113,21 @@ impl PendingOp {
           // `is_devtools_open`.
           flag.store(true, Ordering::SeqCst);
         }
+      }
+      #[cfg(any(debug_assertions, feature = "devtools"))]
+      PendingOp::ClearDevtools(flag) => {
+        let success = match handle.set_web_debugging_access(false).await {
+          Ok(()) => true,
+          Err(e) => {
+            log::warn!("[wry] queued close_devtools failed: {}", e);
+            false
+          }
+        };
+        let current = flag.load(Ordering::SeqCst);
+        flag.store(
+          crate::ohos_pure::devtools_state_after_close(success, current),
+          Ordering::SeqCst,
+        );
       }
     }
   }
@@ -1520,6 +1576,50 @@ fn set_bounds_with_cache(
   Ok(())
 }
 
+/// Queues the initial focus op until the create handshake completes.
+fn queue_initial_focus_if_requested(
+  focused: bool,
+  pending_ops: &Arc<Mutex<Vec<PendingOp>>>,
+  handle_slot: &Arc<OnceLock<WebviewHandle>>,
+  creation_error: &Arc<Mutex<Option<String>>>,
+  runtime: &BridgeExecutor,
+  disposed: &AtomicBool,
+) {
+  if !focused {
+    return;
+  }
+  if let Err(e) = dispatch_or_queue_op(
+    pending_ops,
+    handle_slot,
+    creation_error,
+    runtime,
+    disposed,
+    PendingOp::Focus,
+  ) {
+    log::warn!("[wry] queuing initial focus failed: {}", e);
+  }
+}
+
+/// Applies optional creation-plan fields to a native create request.
+fn apply_creation_plan_to_request(
+  mut request: WebviewCreateRequest,
+  plan: &crate::ohos_pure::CreationPlan,
+) -> WebviewCreateRequest {
+  if let Some(parent_handle) = plan.parent_handle {
+    request = request.parent_node(parent_handle);
+  }
+  if let Some(enabled) = plan.dom_storage_access {
+    request = request.dom_storage_access(enabled);
+  }
+  if let Some(enabled) = plan.underlay {
+    request = request.underlay(enabled);
+  }
+  if let Some(enabled) = plan.native_keyboard {
+    request = request.native_keyboard(enabled);
+  }
+  request
+}
+
 impl InnerWebView {
   pub(crate) fn new_as_child(
     window: &impl raw_window_handle::HasWindowHandle,
@@ -1546,33 +1646,45 @@ impl InnerWebView {
   ) -> Result<Self> {
     let WebViewAttributes {
       id,
-      ref url,
-      html,
-      incognito,
-      initialization_scripts,
-      ipc_handler,
-      #[cfg(any(debug_assertions, feature = "devtools"))]
-      devtools,
-      custom_protocols,
-      background_color,
-      transparent,
-      visible,
-      headers,
-      autoplay,
+      // OHOS explicitly ignores these attributes (see `ohos_pure::unsupported_attr_names`):
+      // `context` (no shared web context on OHOS), `accept_first_mouse`,
+      // `back_forward_navigation_gestures`, `proxy_config`,
+      // `background_throttling`, `general_autofill_enabled`.
+      context: _,
+      accept_first_mouse: _,
+      back_forward_navigation_gestures: _,
+      proxy_config: _,
+      background_throttling: _,
+      general_autofill_enabled: _,
       user_agent,
-      javascript_disabled,
+      visible,
+      transparent,
+      background_color,
+      ref url,
+      headers,
+      zoom_hotkeys_enabled,
+      html,
+      initialization_scripts,
+      custom_protocols,
+      ipc_handler,
+      drag_drop_handler,
       navigation_handler,
-      document_title_changed_handler,
-      on_page_load_handler,
-      new_window_req_handler,
       download_started_handler,
       download_completed_handler,
-      bounds,
+      new_window_req_handler,
       clipboard,
-      zoom_hotkeys_enabled,
-      drag_drop_handler,
-      ..
+      devtools,
+      document_title_changed_handler,
+      incognito,
+      autoplay,
+      on_page_load_handler,
+      focused,
+      bounds,
+      javascript_disabled,
     } = attributes;
+    // `devtools` is only consumed when the devtools gate is compiled in.
+    #[cfg(not(any(debug_assertions, feature = "devtools")))]
+    let _ = devtools;
 
     let initial_url = url.clone();
     let initial_headers = headers;
@@ -1580,6 +1692,16 @@ impl InnerWebView {
     let id = id
       .map(|id| id.to_string())
       .unwrap_or_else(|| COUNTER.next().to_string());
+
+    let plan = crate::ohos_pure::creation_plan(&crate::ohos_pure::CreationInput {
+      focused,
+      transparent,
+      background_color: background_color.map(rgba_to_argb_hex),
+      parent_handle: pl_attrs.parent_handle,
+      dom_storage_access: pl_attrs.dom_storage_access,
+      underlay: pl_attrs.underlay,
+      native_keyboard: pl_attrs.native_keyboard,
+    });
 
     let window_id = pl_attrs.window_id.unwrap_or(0);
     let use_https = pl_attrs.use_https;
@@ -1622,7 +1744,7 @@ impl InnerWebView {
       })?;
     let client = WebviewClient::from_plugin(bridge_runtime, &webview_plugin)
       .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
-    let runtime = BridgeExecutor::new();
+    let runtime = BridgeExecutor::shared().map_err(Error::OpenHarmonyInitError)?;
 
     // State shared with callbacks
     let page_loaded = Arc::new(AtomicBool::new(false));
@@ -1766,9 +1888,11 @@ impl InnerWebView {
     if let Some(new_window_req_handler) = new_window_req_handler {
       let handler = Arc::new(SendSyncBox(new_window_req_handler));
       callbacks_builder = callbacks_builder.on_new_window_request(move |req| {
+        let geometry =
+          crate::ohos_pure::new_window_features_from_parts(req.width, req.height, req.x, req.y);
         let features = crate::NewWindowFeatures {
-          size: None,
-          position: None,
+          size: geometry.size,
+          position: geometry.position,
           opener: crate::NewWindowOpener {},
         };
         match (handler.0)(req.target_url, features) {
@@ -1792,9 +1916,12 @@ impl InnerWebView {
       let handler = Arc::new(SendSyncBox(drag_drop_handler));
       let h_enter = handler.clone();
       callbacks_builder = callbacks_builder.on_drag_enter(move |event| {
+        // ArkWeb's drag-enter event carries no path list; only `onDrop` can
+        // read file data. Keep coordinates and never fabricate paths.
+        let payload = crate::ohos_pure::drag_enter_payload(event.x, event.y);
         let _ = (h_enter.0)(crate::DragDropEvent::Enter {
-          paths: vec![],
-          position: (event.x as i32, event.y as i32),
+          paths: payload.paths.into_iter().map(PathBuf::from).collect(),
+          position: (payload.x as i32, payload.y as i32),
         });
       });
       let h_over = handler.clone();
@@ -1857,13 +1984,14 @@ impl InnerWebView {
         // #186: forward the intercepted request's method + parallel header
         // arrays when the ArkTS plugin sent them (None on older plugins --
         // the builder then keeps the historical GET/no-headers shape).
-        dispatch_https_intercept_sync(
+        dispatch_https_intercept_sync_with_body(
           &req.url,
           &https_id,
           &https_protocols,
           req.method.as_deref(),
           req.header_names.as_deref(),
           req.header_values.as_deref(),
+          req.body.as_deref(),
         )
       });
     }
@@ -1976,8 +2104,6 @@ impl InnerWebView {
     // 5. Build create request
     let initial_bounds = bounds.unwrap_or_default();
 
-    let bg_color_str = background_color.map(rgba_to_argb_hex);
-
     // ArkWeb's `javaScriptOnDocumentStart` only injects a `ScriptItem` whose
     // `scriptRules` array matches the document origin. An EMPTY array matches
     // no document, so none of the tauri init scripts (including the one that
@@ -2038,23 +2164,23 @@ impl InnerWebView {
     // running (including the `__TAURI_INTERNALS__` bootstrap), and an
     // uncaught runtime error aborts the remaining scripts — per-script
     // error isolation is lost versus Android.
-    let merged_scripts: Vec<WebviewInitializationScript> = if initialization_scripts.is_empty() {
-      Vec::new()
-    } else {
-      let body = initialization_scripts
-        .iter()
-        .map(|s| s.script.as_str())
-        .collect::<Vec<_>>()
-        .join(";\n");
-      vec![WebviewInitializationScript {
-        script: body,
-        script_rules,
-      }]
-    };
+    let script_bodies: Vec<String> = initialization_scripts
+      .iter()
+      .map(|s| s.script.clone())
+      .collect();
+    let merged_scripts: Vec<WebviewInitializationScript> =
+      crate::ohos_pure::merge_initialization_scripts(&script_bodies)
+        .map(|body| {
+          vec![WebviewInitializationScript {
+            script: body,
+            script_rules,
+          }]
+        })
+        .unwrap_or_default();
 
     let mut create_req = WebviewCreateRequest::new(&id)
       .style(WebviewStyle {
-        background_color: bg_color_str,
+        background_color: plan.background_color.clone(),
         // #188: forward the requested visibility through the existing
         // `WebviewStyle.visible` wire field (zero NAPI change); the ArkTS
         // receiver treats `true`/unset identically.
@@ -2069,11 +2195,12 @@ impl InnerWebView {
         ..Default::default()
       })
       .initialization_scripts(merged_scripts)
-      .transparent(transparent);
+      .transparent(plan.transparent);
 
     if incognito {
       create_req = create_req.incognito(true);
     }
+    create_req = apply_creation_plan_to_request(create_req, &plan);
 
     // Set url or html. `url` wins when both are provided — the documented
     // cross-platform contract (`WebViewAttributes::html`: "This will be
@@ -2261,6 +2388,18 @@ impl InnerWebView {
       }
     });
 
+    // 6b. Apply `focused` after creation: queue the focus op until the
+    // create handshake completes (the create drain replays it in order).
+    let disposed = AtomicBool::new(false);
+    queue_initial_focus_if_requested(
+      plan.focused,
+      &pending_ops,
+      &handle_slot,
+      &creation_error,
+      &runtime,
+      &disposed,
+    );
+
     // 7. Register https intercept protocols (async, fire-and-forget)
     if use_https && !shared_for_intercept.is_empty() {
       let protocol_names: Vec<String> = shared_for_intercept.keys().cloned().collect();
@@ -2323,7 +2462,7 @@ impl InnerWebView {
       #[cfg(any(debug_assertions, feature = "devtools"))]
       devtools_open,
       incognito,
-      disposed: AtomicBool::new(false),
+      disposed,
       https_rewrite_protocols,
     })
   }
@@ -2383,12 +2522,10 @@ impl InnerWebView {
         "Page not fully loaded. Call print after onPageEnd.".into(),
       ));
     }
-    let temp_path = std::env::temp_dir().join(format!(
-      "wry_print_{}.pdf",
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    let seq = PRINT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = std::env::temp_dir().join(crate::ohos_pure::print_temp_file_name(
+      std::process::id(),
+      seq,
     ));
     let path_str = temp_path.to_string_lossy().to_string();
     self.dispatch_or_queue(PendingOp::Print(path_str))?;
@@ -2531,14 +2668,32 @@ impl InnerWebView {
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn close_devtools(&self) {
     let _ = devtools_close_intent();
-    if let Some(handle) = self.try_handle() {
-      self.runtime.spawn(async move {
-        if let Err(e) = handle.set_web_debugging_access(false).await {
-          log::warn!("[wry] close_devtools failed: {}", e);
+    match self.try_handle() {
+      Some(handle) => {
+        let flag = Arc::clone(&self.devtools_open);
+        self.runtime.spawn(async move {
+          let success = match handle.set_web_debugging_access(false).await {
+            Ok(()) => true,
+            Err(e) => {
+              log::warn!("[wry] close_devtools failed: {}", e);
+              false
+            }
+          };
+          let current = flag.load(Ordering::SeqCst);
+          flag.store(
+            crate::ohos_pure::devtools_state_after_close(success, current),
+            Ordering::SeqCst,
+          );
+        });
+      }
+      None => {
+        if let Err(e) =
+          self.dispatch_or_queue(PendingOp::ClearDevtools(Arc::clone(&self.devtools_open)))
+        {
+          log::warn!("[wry] close_devtools queue failed: {}", e);
         }
-      });
+      }
     }
-    self.devtools_open.store(false, Ordering::SeqCst);
   }
 
   /// #253: open-state mirror of the devtools visibility -- `true` only while
@@ -2642,35 +2797,35 @@ impl InnerWebView {
   }
 
   pub fn set_cookie(&self, cookie: &Cookie<'_>) -> Result<()> {
-    let domain = cookie.domain();
-    let url = match domain {
-      Some(d) if !d.is_empty() => format!("https://{}", d.trim_start_matches('.')),
-      _ => {
-        // Review W29-12: same three-state freshness router as `url()` /
-        // `cookies()` — on the Main thread the sync bridge refresh picks up
-        // SPA pushState navigations the page-begin/end event cache never
-        // observes, so the cookie lands on the URL the user actually sees.
-        // Worker / Uninitialized keep the cache-only behavior (no bridge
-        // touch), the same arms `url()` documents.
-        let current_url =
-          url_with_main_thread_refresh(ohos_main_thread_status(), &self.id, &self.url_cache)?;
-        if !current_url.is_empty() {
-          current_url
-        } else {
-          // Review #20: this arm used to return Ok(()) — a false success: the
-          // cookie was never dispatched and the caller could not tell. The
-          // target URL is genuinely undeterminable here (no cookie `Domain`
-          // and no loaded page to inherit one from), so report the failure.
-          log::warn!(
-            "[wry] set_cookie: cannot determine target URL (no domain and no current URL)"
-          );
-          return Err(Error::OpenHarmonyWebviewError(
-            "set_cookie: cannot determine target URL (no cookie Domain and no current page URL)"
-              .into(),
-          ));
+    let url =
+      match crate::ohos_pure::cookie_target_url(cookie.domain().unwrap_or(""), cookie.path()) {
+        Some(url) => url,
+        None => {
+          // Review W29-12: same three-state freshness router as `url()` /
+          // `cookies()` — on the Main thread the sync bridge refresh picks up
+          // SPA pushState navigations the page-begin/end event cache never
+          // observes, so the cookie lands on the URL the user actually sees.
+          // Worker / Uninitialized keep the cache-only behavior (no bridge
+          // touch), the same arms `url()` documents.
+          let current_url =
+            url_with_main_thread_refresh(ohos_main_thread_status(), &self.id, &self.url_cache)?;
+          if !current_url.is_empty() {
+            current_url
+          } else {
+            // Review #20: this arm used to return Ok(()) — a false success: the
+            // cookie was never dispatched and the caller could not tell. The
+            // target URL is genuinely undeterminable here (no cookie `Domain`
+            // and no loaded page to inherit one from), so report the failure.
+            log::warn!(
+              "[wry] set_cookie: cannot determine target URL (no domain and no current URL)"
+            );
+            return Err(Error::OpenHarmonyWebviewError(
+              "set_cookie: cannot determine target URL (no cookie Domain and no current page URL)"
+                .into(),
+            ));
+          }
         }
-      }
-    };
+      };
     // Review #33: the serialization validates each field (see
     // `format_set_cookie_value`) — an injectable value fails HERE, before
     // anything is dispatched.
@@ -2701,7 +2856,7 @@ impl InnerWebView {
         // store selector explicitly, so an incognito webview's main-thread
         // probe observes the ephemeral store's cookies.
         let cookie_str =
-          openharmony_ability_plugin_webview::fetch_cookies_sync(url, self.incognito, false)
+          openharmony_ability_plugin_webview::fetch_cookies_sync(url, self.incognito, true)
             .map_err(|e| {
               Error::OpenHarmonyWebviewError(format!(
                 "cookies_for_url (native cookie manager): {e}"
@@ -2980,7 +3135,13 @@ impl InnerWebView {
   /// for the dispose case.
   pub fn dispose_child(&self) {
     if dispose_once(&self.disposed) {
-      let _ = self.dispatch_or_queue(PendingOp::Remove);
+      if let Err(e) = self.dispatch_or_queue(PendingOp::Remove) {
+        log::warn!(
+          "[wry] dispose_child: dispatching Remove for '{}' failed: {}",
+          self.id,
+          e
+        );
+      }
       if let Err(e) = self.client.rollback_registrations(&self.id) {
         log::warn!(
           "[wry] dispose_child: dropping the registry entries for '{}' failed: {}",
@@ -3077,19 +3238,71 @@ pub fn platform_webview_version() -> Result<String> {
 /// since it's not a real domain, but this only happens for async handlers, which the default
 /// tauri handler is not). A warning is logged so the issue is visible.
 ///
-/// #186: the intercepted request's method and headers are carried through from
-/// the ArkTS interceptor (`WebResourceRequest.getRequestMethod()`/`getRequestHeader()`,
-/// parallel same-order name/value arrays on the NAPI wire). `None` -- the shape
-/// older bridge plugins send -- keeps the previous request shape (method=GET,
-/// no headers), so old ArkTS plugins stay compatible. A malformed method falls
-/// back to GET; a single malformed header (name/value not a legal HTTP token)
-/// is skipped with a debug log rather than failing the whole request. The
-/// request body is NOT forwarded: the OHOS platform exposes no accessor for
-/// it (disclosed in ohos-platform-limitations). W26-5: the body-framing
-/// headers `content-length` and `transfer-encoding` are dropped from the
-/// forwarded set (case-insensitively) -- the rebuilt request's body is always
-/// empty, so forwarding a stale framing header would make a downstream
-/// consumer wait for body bytes (or a chunked terminator) that never arrive.
+/// Extracts the forwarded method, headers, and body for an intercepted HTTPS
+/// request.
+///
+/// Invalid method/header entries are skipped with a debug log rather than
+/// failing the whole request. The header/body framing adjustment is delegated
+/// to [`crate::ohos_pure::apply_https_intercept_body`]: with a body,
+/// `transfer-encoding` is dropped (already de-chunked) and `content-length` is
+/// preserved or filled in from the body length; without a body both framing
+/// headers are dropped because the rebuilt request's body is empty.
+fn https_intercept_request_parts(
+  method: Option<&str>,
+  header_names: Option<&[String]>,
+  header_values: Option<&[String]>,
+  body: Option<&[u8]>,
+) -> (
+  Option<http::Method>,
+  std::collections::BTreeMap<String, String>,
+  Option<Vec<u8>>,
+) {
+  let parsed_method = method.and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
+    Ok(m) => Some(m),
+    Err(_) => {
+      log::debug!("[wry https-intercept] invalid method '{m}', falling back to GET");
+      None
+    }
+  });
+  let mut headers: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+  if let (Some(names), Some(values)) = (header_names, header_values) {
+    for (name, value) in names.iter().zip(values.iter()) {
+      let Ok(parsed_name) = http::HeaderName::from_bytes(name.as_bytes()) else {
+        // One bad header must not sink the request -- skip it.
+        log::debug!("[wry https-intercept] skipping invalid header '{name}': '{value}'");
+        continue;
+      };
+      if http::HeaderValue::from_str(value).is_err() {
+        log::debug!("[wry https-intercept] skipping invalid header '{name}': '{value}'");
+        continue;
+      }
+      headers
+        .entry(parsed_name.as_str().to_string())
+        .and_modify(|existing| {
+          existing.push_str(", ");
+          existing.push_str(value);
+        })
+        .or_insert_with(|| value.clone());
+    }
+  }
+  let (headers, body) = crate::ohos_pure::apply_https_intercept_body(headers, body);
+  (parsed_method, headers, body)
+}
+
+/// #186: the intercepted request's method, headers, and body are carried through
+/// from the ArkTS interceptor (`WebResourceRequest.getRequestMethod()`/`getRequestHeader()`
+/// and the `http_body_stream()` bytes read by the ability layer; parallel
+/// same-order name/value arrays on the NAPI wire). `None` -- the shape older
+/// bridge plugins send -- keeps the previous request shape (method=GET, no
+/// headers, empty body), so old ArkTS plugins stay compatible. A malformed
+/// method falls back to GET; a single malformed header (name/value not a legal
+/// HTTP token) is skipped with a debug log rather than failing the whole
+/// request. Body-framing headers are normalized by
+/// [`https_intercept_request_parts`]: with a body, `transfer-encoding` is
+/// dropped (already de-chunked) and `content-length` is preserved or filled in;
+/// without a body both are dropped so a downstream consumer never waits for
+/// body bytes that never arrive.
+#[cfg(test)]
 fn dispatch_https_intercept_sync(
   url: &str,
   webview_id: &str,
@@ -3097,6 +3310,26 @@ fn dispatch_https_intercept_sync(
   method: Option<&str>,
   header_names: Option<&[String]>,
   header_values: Option<&[String]>,
+) -> WebviewHttpsInterceptResponse {
+  dispatch_https_intercept_sync_with_body(
+    url,
+    webview_id,
+    protocols,
+    method,
+    header_names,
+    header_values,
+    None,
+  )
+}
+
+fn dispatch_https_intercept_sync_with_body(
+  url: &str,
+  webview_id: &str,
+  protocols: &HashMap<String, SharedProtocolHandler>,
+  method: Option<&str>,
+  header_names: Option<&[String]>,
+  header_values: Option<&[String]>,
+  body: Option<&[u8]>,
 ) -> WebviewHttpsInterceptResponse {
   log::debug!(
     "[wry https-intercept] enter: url={} webview_id={}",
@@ -3137,45 +3370,18 @@ fn dispatch_https_intercept_sync(
   );
 
   // #186: rebuild the intercepted request's method + headers when the ArkTS
-  // interceptor supplied them. Defaults preserve the old wire shape.
-  let parsed_method = method.and_then(|m| match http::Method::from_bytes(m.as_bytes()) {
-    Ok(m) => Some(m),
-    Err(_) => {
-      log::debug!("[wry https-intercept] invalid method '{m}', falling back to GET");
-      None
-    }
-  });
+  // interceptor supplied them. Defaults preserve the old wire shape. Body and
+  // body-framing headers are normalized by `https_intercept_request_parts`.
+  let (parsed_method, forwarded_headers, forwarded_body) =
+    https_intercept_request_parts(method, header_names, header_values, body);
   let mut builder = Request::builder().uri(&original_url);
   if let Some(m) = &parsed_method {
     builder = builder.method(m.clone());
   }
-  if let (Some(names), Some(values)) = (header_names, header_values) {
-    for (name, value) in names.iter().zip(values.iter()) {
-      let parsed_name = http::HeaderName::from_bytes(name.as_bytes());
-      let value_ok = http::HeaderValue::from_str(value).is_ok();
-      if parsed_name.is_err() || !value_ok {
-        // One bad header must not sink the request -- skip it.
-        log::debug!("[wry https-intercept] skipping invalid header '{name}': '{value}'");
-        continue;
-      }
-      // W26-5: the body is never forwarded (always empty), so body-framing
-      // headers must not be forwarded either -- a stale `content-length` /
-      // `transfer-encoding` would make a downstream consumer wait for body
-      // bytes that never arrive. Dropped case-insensitively via the parsed
-      // (lowercased) name.
-      let header_name = parsed_name.unwrap();
-      if header_name == http::header::CONTENT_LENGTH
-        || header_name == http::header::TRANSFER_ENCODING
-      {
-        log::debug!(
-          "[wry https-intercept] dropping body-framing header '{name}' (body is not forwarded)"
-        );
-        continue;
-      }
-      builder = builder.header(header_name, value);
-    }
+  for (name, value) in &forwarded_headers {
+    builder = builder.header(name.as_str(), value.as_str());
   }
-  let request = match builder.body(Vec::new()) {
+  let request = match builder.body(forwarded_body.unwrap_or_default()) {
     Ok(r) => r,
     Err(e) => {
       log::warn!(
@@ -3339,21 +3545,21 @@ fn rgba_to_argb_hex(color: RGBA) -> String {
 /// last-value-wins. Callers sending non-list headers with the same name twice
 /// should not expect engine-side re-splitting; that residual is a wire-shape
 /// limit, disclosed rather than fixable without a cross-repo wire change.
-/// Non-UTF-8 values still degrade to the empty string (pre-existing
-/// disclosed behavior).
+/// Non-UTF-8 values are preserved through lossy conversion (with a warning on
+/// OHOS) instead of degrading to the empty string.
 fn headers_to_btree(headers: &http::HeaderMap) -> std::collections::BTreeMap<String, String> {
   // The explicit value type is load-bearing: `and_modify`'s closure parameter
   // type must be fixed before `or_insert_with` resolves the entry's value.
   let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
   for (k, v) in headers.iter() {
-    let value = v.to_str().unwrap_or("");
+    let value = crate::ohos_pure::header_value_lossy(v.as_bytes());
     map
       .entry(k.as_str().to_string())
       .and_modify(|existing| {
         existing.push_str(", ");
-        existing.push_str(value);
+        existing.push_str(&value);
       })
-      .or_insert_with(|| value.to_string());
+      .or_insert_with(|| value);
   }
   map
 }
@@ -3492,14 +3698,12 @@ fn format_set_cookie_value(cookie: &Cookie<'_>) -> Result<String> {
 
 /// Resolves the eval-callback payload for an evaluation outcome (#194).
 /// Success keeps the existing semantics (result text; `None` -> empty), while
-/// a failure yields the literal `"null"` so the awaiting promise settles
-/// instead of hanging forever.
-fn eval_callback_payload<E>(result: &std::result::Result<Option<String>, E>) -> String {
-  match result {
-    Ok(Some(s)) => s.clone(),
-    Ok(None) => String::new(),
-    Err(_) => "null".to_string(),
-  }
+/// a failure yields a JSON error object (`{"error":"..."}`) so the awaiting
+/// promise settles with an observable error instead of hanging forever.
+fn eval_callback_payload<E: std::fmt::Display>(
+  result: &std::result::Result<Option<String>, E>,
+) -> String {
+  crate::ohos_pure::eval_callback_payload(result)
 }
 
 /// Resolves the initial value of the URL cache for a created webview (#199):
@@ -3559,6 +3763,12 @@ mod tests {
     DEVTOOLS_UT_LOCK
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+
+  /// Test-only bridge executor constructor. Panics only inside the test
+  /// module when the host test runtime cannot be created.
+  fn test_executor() -> BridgeExecutor {
+    BridgeExecutor::new().unwrap_or_else(|e| panic!("test bridge runtime: {e}"))
   }
 
   #[test]
@@ -3716,15 +3926,19 @@ mod tests {
     assert!(v.contains("; Max-Age=60"), "Max-Age missing: {v}");
   }
 
-  // #194: eval failures settle the awaiting callback with the literal "null".
+  // #194: eval failures settle the awaiting callback with a JSON error object.
 
-  /// UT for #194: a failed evaluation maps to the `"null"` callback payload so
-  /// the pending promise settles instead of hanging.
-  /// # Brief: feed an `Err` outcome to the payload helper and assert `"null"`.
+  /// UT for #194: a failed evaluation maps to a JSON error object so the
+  /// pending promise settles with an observable error instead of hanging.
+  /// # Brief: feed an `Err` outcome to the payload helper and assert the
+  /// `{"error":"..."}` shape.
   #[test]
-  fn ut_eval_callback_payload_failure_is_null() {
+  fn ut_eval_callback_payload_failure_is_json_object() {
     let err = crate::Error::OpenHarmonyInitError("bridge gone".into());
-    assert_eq!(eval_callback_payload(&Err(err)), "null");
+    assert_eq!(
+      eval_callback_payload(&Err(err)),
+      "{\"error\":\"bridge gone\"}"
+    );
   }
 
   /// UT for #194: successful evaluations keep the existing payload semantics
@@ -4343,7 +4557,7 @@ mod tests {
     // Review #16: the disposal fence travels with the real signature; this UT
     // keeps it clear (not disposed) -- the fence behavior has its own UT.
     let disposed = AtomicBool::new(false);
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
 
     // Pre-handshake: both ops land in the production queue, order preserved.
     // #253: the queued open carries its webview's open-state flag (scratch
@@ -4463,7 +4677,7 @@ mod tests {
     let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
     let disposed = AtomicBool::new(false);
 
     // open_devtools' first step flips the intent; then the None arm hits the
@@ -4576,7 +4790,7 @@ mod tests {
   /// a live executor's handle - the paths under test (probe, queue arm) never
   /// spawn through it.
   fn dead_pump_executor_for_ut() -> BridgeExecutor {
-    let live = BridgeExecutor::new();
+    let live = test_executor();
     let finished = std::thread::Builder::new()
       .name("ut-dead-pump".into())
       .spawn(|| {})
@@ -4592,7 +4806,7 @@ mod tests {
     }
     BridgeExecutor {
       handle: live.handle.clone(),
-      pump_thread: Arc::new(Mutex::new(finished)),
+      pump_thread: Some(Arc::new(Mutex::new(finished))),
     }
   }
 
@@ -4605,7 +4819,7 @@ mod tests {
   /// # Brief: 1) get the executor 2) assert `pump_thread_alive` is true.
   #[test]
   fn ut_bridge_executor_pump_thread_alive_probe_healthy() {
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
     assert!(
       runtime.pump_thread_alive(),
       "a fresh bridge runtime must report a live pump thread"
@@ -4833,7 +5047,7 @@ mod tests {
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let disposed = AtomicBool::new(false);
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
     let bounds_cache = Mutex::new(Rect {
       position: dpi::LogicalPosition::new(10.0, 20.0).into(),
       size: dpi::LogicalSize::new(100.0, 50.0).into(),
@@ -4977,6 +5191,9 @@ mod tests {
         if let Ok(v) = value.to_str() {
           c.push(format!("header:{}={v}", name.as_str()));
         }
+      }
+      if !req.body().is_empty() {
+        c.push(format!("body={:?}", req.body()));
       }
       drop(c);
       let resp = http::Response::builder()
@@ -5268,7 +5485,7 @@ mod tests {
     let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
     let disposed = AtomicBool::new(true); // fence set by dispose_child/Drop
 
     assert!(
@@ -5314,7 +5531,7 @@ mod tests {
     let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
     let disposed = AtomicBool::new(false);
 
     for _ in 0..PRE_HANDSHAKE_QUEUE_CAP {
@@ -5359,7 +5576,7 @@ mod tests {
     let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let runtime = BridgeExecutor::new();
+    let runtime = test_executor();
     let disposed = AtomicBool::new(false);
 
     for _ in 0..PRE_HANDSHAKE_QUEUE_CAP {
@@ -5496,10 +5713,10 @@ mod tests {
 
   /// UT for review #27: repeated header names are comma-joined into
   /// order-preserving list form instead of structurally keeping only the last
-  /// value; single values pass through unchanged and a non-UTF-8 value still
-  /// degrades to the empty string.
+  /// value; single values pass through unchanged and a non-UTF-8 value is
+  /// preserved through lossy conversion.
   /// # Brief: build a HeaderMap with one duplicated name + two singles, assert
-  /// the joined/single/empty shapes.
+  /// the joined/single/lossy shapes.
   #[test]
   fn ut_headers_to_btree_joins_duplicate_names() {
     let mut headers = http::HeaderMap::new();
@@ -5532,8 +5749,188 @@ mod tests {
     );
     assert_eq!(
       map.get("x-custom").map(String::as_str),
-      Some(""),
-      "non-UTF-8 values degrade to the empty string (pre-existing behavior)"
+      Some("\u{FFFD}\u{FFFD}"),
+      "non-UTF-8 values are preserved through lossy conversion"
+    );
+  }
+
+  // ─── R3 P3 group 2/3 device UTs (OHOS target only) ─────────────────────────
+
+  /// UT for W7: a successful close clears the per-webview open-state flag; a
+  /// failed close keeps it.
+  #[test]
+  fn ut_close_devtools_success_clears_flag() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let current = flag.load(Ordering::SeqCst);
+    flag.store(
+      crate::ohos_pure::devtools_state_after_close(true, current),
+      Ordering::SeqCst,
+    );
+    assert!(
+      !flag.load(Ordering::SeqCst),
+      "successful close must clear the open-state flag"
+    );
+
+    let failed = Arc::new(AtomicBool::new(true));
+    let current = failed.load(Ordering::SeqCst);
+    failed.store(
+      crate::ohos_pure::devtools_state_after_close(false, current),
+      Ordering::SeqCst,
+    );
+    assert!(
+      failed.load(Ordering::SeqCst),
+      "failed close must keep the open-state flag"
+    );
+  }
+
+  /// UT for W9: a close issued before the handle is ready queues a
+  /// `ClearDevtools` op carrying the open-state flag; a successful replay
+  /// clears the flag.
+  #[cfg(any(debug_assertions, feature = "devtools"))]
+  #[test]
+  fn ut_devtools_close_queues_clear_op() {
+    let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
+    let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let disposed = AtomicBool::new(false);
+    let runtime = test_executor();
+    let flag = Arc::new(AtomicBool::new(true));
+
+    dispatch_or_queue_op(
+      &queue,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      PendingOp::ClearDevtools(Arc::clone(&flag)),
+    )
+    .expect("pre-handshake close must queue");
+
+    {
+      let guard = queue.lock().unwrap();
+      assert_eq!(guard.len(), 1, "queued close must sit in the queue");
+      assert!(
+        matches!(guard[0], PendingOp::ClearDevtools(_)),
+        "queued close must keep its variant"
+      );
+    }
+
+    // Replay-success shape: apply the transition the execute arm performs.
+    let current = flag.load(Ordering::SeqCst);
+    flag.store(
+      crate::ohos_pure::devtools_state_after_close(true, current),
+      Ordering::SeqCst,
+    );
+    assert!(!flag.load(Ordering::SeqCst));
+  }
+
+  /// UT for W21: disposing an already-disposed webview surfaces a dispatch
+  /// error instead of panicking; the fence fires exactly once.
+  #[test]
+  fn ut_dispose_child_logs_dispatch_failure() {
+    let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
+    let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let disposed = AtomicBool::new(true);
+    let runtime = test_executor();
+
+    let err = dispatch_or_queue_op(
+      &queue,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      PendingOp::Remove,
+    )
+    .expect_err("disposed webview must refuse dispatch");
+    assert!(
+      !err.to_string().is_empty(),
+      "dispatch error must carry a message"
+    );
+    assert!(
+      !dispose_once(&disposed),
+      "dispose fence must already be consumed"
+    );
+  }
+
+  /// UT for W19: the bridge init error carries the failure stage, and an
+  /// inert executor reports a dead pump thread while dropping spawns safely.
+  #[test]
+  fn ut_bridge_init_failure_returns_err() {
+    let message = crate::ohos_pure::bridge_init_error("create runtime", "os error 11");
+    assert_eq!(
+      message,
+      "wry bridge runtime initialization failed (create runtime): os error 11"
+    );
+    let inert = BridgeExecutor::inert();
+    assert!(
+      !inert.pump_thread_alive(),
+      "inert executor must report a dead pump thread"
+    );
+    inert.spawn(async {});
+  }
+
+  /// UT for W15/W16: an intercepted request with a body forwards the body and
+  /// normalizes framing headers (`transfer-encoding` dropped, missing
+  /// `content-length` filled in).
+  #[test]
+  fn ut_intercept_body_and_content_length_forwarded() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let resp = dispatch_https_intercept_sync_with_body(
+      "https://myproto.localhost/data",
+      "w1",
+      &https_capture_handler("myproto", Arc::clone(&captured)),
+      Some("POST"),
+      Some(&[
+        "Content-Length".to_string(),
+        "transfer-encoding".to_string(),
+        "x-keep".to_string(),
+      ]),
+      Some(&["3".to_string(), "chunked".to_string(), "1".to_string()]),
+      Some(b"abc"),
+    );
+    assert!(resp.handled);
+    let lines = captured_lines(&captured);
+    assert!(
+      lines.contains(&"header:content-length=3".to_string()),
+      "content-length must be preserved: {lines:?}"
+    );
+    assert!(
+      !lines
+        .iter()
+        .any(|l| l.starts_with("header:transfer-encoding")),
+      "transfer-encoding must be dropped: {lines:?}"
+    );
+    assert!(
+      lines.contains(&"header:x-keep=1".to_string()),
+      "unrelated headers must pass through: {lines:?}"
+    );
+    assert!(
+      lines.contains(&"body=[97, 98, 99]".to_string()),
+      "body must be forwarded: {lines:?}"
+    );
+
+    let captured_missing = Arc::new(Mutex::new(Vec::new()));
+    let resp = dispatch_https_intercept_sync_with_body(
+      "https://myproto.localhost/data",
+      "w1",
+      &https_capture_handler("myproto", Arc::clone(&captured_missing)),
+      Some("POST"),
+      Some(&["transfer-encoding".to_string()]),
+      Some(&["chunked".to_string()]),
+      Some(b"hi"),
+    );
+    assert!(resp.handled);
+    let lines = captured_lines(&captured_missing);
+    assert!(
+      lines.contains(&"header:content-length=2".to_string()),
+      "missing content-length must be filled from body length: {lines:?}"
+    );
+    assert!(
+      !lines
+        .iter()
+        .any(|l| l.starts_with("header:transfer-encoding")),
+      "transfer-encoding must be dropped: {lines:?}"
     );
   }
 }
