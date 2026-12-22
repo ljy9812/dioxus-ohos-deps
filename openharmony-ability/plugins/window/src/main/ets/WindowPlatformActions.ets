@@ -38,6 +38,15 @@ interface WindowTouchableAreasApi {
   setTouchableAreas?: (rects: window.Rect[]) => Promise<void>;
 }
 
+interface WindowSystemBarApi {
+  setWindowSystemBarProperties?: (properties: window.SystemBarProperties) => Promise<void>;
+  setSpecificSystemBarEnabled?: (
+    name: window.SpecificSystemBar,
+    enable: boolean,
+    enableAnimation?: boolean,
+  ) => Promise<void>;
+}
+
 function assertCallActive(context: BridgeCallContext): void {
   if (!context.isActive()) {
     throw new Error("Window bridge call is no longer active");
@@ -98,11 +107,12 @@ export function requestUserAttention(
       );
     }
   }
+  const slotType: notificationManager.SlotType = critical
+    ? notificationManager.SlotType.SOCIAL_COMMUNICATION
+    : notificationManager.SlotType.CONTENT_INFORMATION;
   const notification: notificationManager.NotificationRequest = {
     id: notifId,
-    slotType: critical
-      ? notificationManager.SlotType.SOCIAL_COMMUNICATION
-      : notificationManager.SlotType.CONTENT_INFORMATION,
+    notificationSlotType: slotType,
     content: {
       notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
       normal: {
@@ -191,7 +201,7 @@ export function requestUserAttention(
 }
 
 export async function setImePosition(request: ImePositionRequest): Promise<ImePositionResponse> {
-  const cursorInfo: ESObject = {
+  const cursorInfo: inputMethod.CursorInfo = {
     left: Math.round(request.x),
     top: Math.round(request.y),
     width: 1,
@@ -260,11 +270,21 @@ export async function applyWindowInputRegion(
 ): Promise<boolean> {
   assertCallActive(context);
   if (!request.reset && request.rects.length === 0) {
-    await win.setWindowTouchable(false);
+    try {
+      await win.setWindowTouchable(false);
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, "setWindowTouchable(false) failed: %{public}s", String(error));
+      throw error as Error;
+    }
     assertCallActive(context);
     return true;
   }
-  await win.setWindowTouchable(true);
+  try {
+    await win.setWindowTouchable(true);
+  } catch (error) {
+    hilog.warn(DOMAIN, TAG, "setWindowTouchable(true) failed: %{public}s", String(error));
+    throw error as Error;
+  }
   assertCallActive(context);
   const touchAreasApi = win as ESObject as WindowTouchableAreasApi;
   if (
@@ -272,7 +292,18 @@ export async function applyWindowInputRegion(
     typeof touchAreasApi.setTouchableAreas === "function" &&
     (request.reset || request.rects.length <= 10)
   ) {
-    const windowRect = win.getWindowProperties().windowRect;
+    let windowRect: window.Rect;
+    try {
+      windowRect = win.getWindowProperties().windowRect;
+    } catch (error) {
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        "applyWindowInputRegion getWindowProperties failed: %{public}s",
+        String(error),
+      );
+      throw error as Error;
+    }
     const areas: window.Rect[] = request.reset
       ? [{ left: 0, top: 0, width: windowRect.width, height: windowRect.height }]
       : request.rects.map(
@@ -306,7 +337,18 @@ export async function applyWindowInputRegion(
       !request.reset &&
       request.rects.length > 10
     ) {
-      const windowRect = win.getWindowProperties().windowRect;
+      let windowRect: window.Rect;
+      try {
+        windowRect = win.getWindowProperties().windowRect;
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          TAG,
+          "applyWindowInputRegion getWindowProperties failed: %{public}s",
+          String(error),
+        );
+        throw error as Error;
+      }
       try {
         await touchAreasApi.setTouchableAreas([
           { left: 0, top: 0, width: windowRect.width, height: windowRect.height },
@@ -323,7 +365,18 @@ export async function applyWindowInputRegion(
     if (request.reset) {
       regions = [{ x: 0, y: 0, width: "100%", height: "100%" }];
     } else {
-      const uiCtx = win.getUIContext();
+      let uiCtx: UIContext;
+      try {
+        uiCtx = win.getUIContext();
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          TAG,
+          "applyWindowInputRegion getUIContext failed: %{public}s",
+          String(error),
+        );
+        throw error as Error;
+      }
       regions = request.rects.map(
         (r: InputRawRect): Rectangle => ({
           x: uiCtx.px2vp(r.left),
@@ -345,16 +398,30 @@ export async function applyWindowStatusBar(
   context: BridgeCallContext,
 ): Promise<void> {
   assertCallActive(context);
+  const systemBarApi = win as object as WindowSystemBarApi;
+  if (
+    deviceInfo.deviceType === "2in1" ||
+    deviceInfo.deviceType === "pc" ||
+    typeof systemBarApi.setWindowSystemBarProperties !== "function" ||
+    typeof systemBarApi.setSpecificSystemBarEnabled !== "function"
+  ) {
+    throw new Error("Window status bar API is unavailable on this device");
+  }
   const properties: window.SystemBarProperties = {
     statusBarContentColor: request.lightContent ? "#ffffffff" : "#ff000000",
   };
   if (request.background !== undefined && request.background !== null) {
     properties.statusBarColor = colorArgbToHex(request.background);
   }
-  await win.setWindowSystemBarProperties(properties);
-  assertCallActive(context);
-  await win.setSpecificSystemBarEnabled("status", request.enabled, request.animated);
-  assertCallActive(context);
+  try {
+    await systemBarApi.setWindowSystemBarProperties(properties);
+    assertCallActive(context);
+    await systemBarApi.setSpecificSystemBarEnabled("status", request.enabled, request.animated);
+    assertCallActive(context);
+  } catch (error) {
+    hilog.warn(DOMAIN, TAG, "applyWindowStatusBar failed: %{public}s", String(error));
+    throw error as Error;
+  }
 }
 
 export function readTitleButtonRect(win: window.Window): TitleButtonRectResponse {

@@ -179,6 +179,7 @@ export interface ControllerPayload {
   zoom?: number | null;
   x?: number | null;
   y?: number | null;
+  enabled?: boolean | null;
 }
 
 export interface ScriptPayload {
