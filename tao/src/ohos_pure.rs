@@ -978,10 +978,7 @@ mod tests {
 
   #[test]
   fn always_on_top_plan_dispatches_uiability() {
-    assert_eq!(
-      always_on_top_plan(Some(0), true),
-      AlwaysOnTopPlan::Dispatch
-    );
+    assert_eq!(always_on_top_plan(Some(0), true), AlwaysOnTopPlan::Dispatch);
   }
 
   #[test]

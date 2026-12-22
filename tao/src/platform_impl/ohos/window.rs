@@ -2884,7 +2884,10 @@ impl Window {
         return;
       }
       ohos_pure::AlwaysOnTopPlan::SkipNoWindowId => {
-        log::debug!("[tao-ohos] {}", ohos_pure::ALWAYS_ON_TOP_NO_WINDOW_ID_REASON);
+        log::debug!(
+          "[tao-ohos] {}",
+          ohos_pure::ALWAYS_ON_TOP_NO_WINDOW_ID_REASON
+        );
         return;
       }
       ohos_pure::AlwaysOnTopPlan::Dispatch => {}
