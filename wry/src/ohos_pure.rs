@@ -23,6 +23,20 @@ pub(crate) fn unsupported_attr_names() -> &'static [&'static str] {
   ]
 }
 
+/// Stable error message for `WebView::delete_cookie` on OHOS: the platform
+/// exposes no single-cookie deletion API.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn delete_cookie_unsupported_message() -> &'static str {
+  "delete_cookie is not supported on OHOS: the platform exposes no single-cookie deletion API"
+}
+
+/// Stable error message for `WebView::focus_parent` on OHOS: the bridge
+/// exposes no blur or parent-focus operation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn focus_parent_unsupported_message() -> &'static str {
+  "focus_parent is not supported on OHOS: the bridge exposes no blur or parent-focus operation"
+}
+
 /// Input subset of `WebViewAttributes` + `PlatformSpecificWebViewAttributes`
 /// consumed by the OHOS create path.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -142,6 +156,7 @@ pub(crate) fn merge_initialization_scripts(scripts: &[String]) -> Option<String>
 }
 
 /// Builds a process-unique temporary PDF file name for printing.
+#[cfg(test)]
 pub(crate) fn print_temp_file_name(pid: u32, seq: u64) -> String {
   format!("wry_print_{pid}_{seq}.pdf")
 }
@@ -511,6 +526,26 @@ mod tests {
     assert_eq!(
       forwarded_headers.get("x-keep").map(String::as_str),
       Some("1")
+    );
+  }
+
+  #[test]
+  fn delete_cookie_error_message_is_stable() {
+    let message = delete_cookie_unsupported_message();
+    assert!(!message.is_empty());
+    assert_eq!(
+      message,
+      "delete_cookie is not supported on OHOS: the platform exposes no single-cookie deletion API"
+    );
+  }
+
+  #[test]
+  fn focus_parent_error_message_is_stable() {
+    let message = focus_parent_unsupported_message();
+    assert!(!message.is_empty());
+    assert_eq!(
+      message,
+      "focus_parent is not supported on OHOS: the bridge exposes no blur or parent-focus operation"
     );
   }
 }

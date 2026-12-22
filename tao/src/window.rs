@@ -266,10 +266,11 @@ pub struct WindowAttributes {
   ///
   /// **Android / iOS:** Unsupported.
   ///
-  /// - **OHOS:** Creation-time `focused` is ignored. OpenHarmony has no
-  ///   "create unfocused but still focusable" expression, so the window keeps
-  ///   its system-default focusability (keyboard events and input-method
-  ///   binding work). To make the window persistently unfocusable, call
+  /// - **OHOS:** Creation-time `focused` is ignored: tao does not forward it
+  ///   to the platform even though openharmony-ability supports a creation
+  ///   focus option, so the window keeps its system-default focusability
+  ///   (keyboard events and input-method binding work). To make the window
+  ///   persistently unfocusable, call
   ///   [`Window::set_focusable`] with `false` after creation. Note that
   ///   [`Window::set_focus`] cannot transfer a sub-window's input focus (it
   ///   only raises the window).
@@ -567,10 +568,11 @@ impl WindowBuilder {
   ///
   /// ## Platform-specific
   ///
-  /// - **OpenHarmony:** Ignored at creation time - the platform backend does
-  ///   not consume a window icon during window creation (committer #168);
-  ///   the runtime `set_window_icon` on OHOS is a silent no-op (no dispatch),
-  ///   so the icon has no effect for the lifetime of the window.
+  /// - **OpenHarmony:** Applied at creation time through the same runtime
+  ///   icon path as [`Window::set_window_icon`]: effective on API 22+ PC/2in1
+  ///   UIAbility windows via `setMissionWindowIcon`; skipped with a warning on
+  ///   SubWindow-kind windows, older APIs, non-PC/2in1 device forms, or
+  ///   non-square / oversized (> 1024 px) icons.
   ///
   /// [`Window::set_window_icon`]: crate::window::Window::set_window_icon
   #[inline]
@@ -1270,10 +1272,11 @@ impl Window {
   ///
   /// - **Linux(x11):** Result depends on the system's window manager. Consider this setting a suggestion.
   /// - **Linux(Wayland) / iOS / Android:** Unsupported.
-  /// - **OpenHarmony:** Records the intent bit and dispatches `setWindowTopmost`
-  ///   (API 14+, requires `ohos.permission.WINDOW_TOPMOST`); only effective for
-  ///   freeform windows - the main (UIAbility) window is the supported form, and
-  ///   Sub-windows error out (ArkTS throws; tao catches and warns, non-fatal).
+  /// - **OpenHarmony:** UIAbility-kind windows record the intent (readable via
+  ///   `is_always_on_top`) and dispatch `setWindowTopmost` (API 14+, requires
+  ///   `ohos.permission.WINDOW_TOPMOST`); only effective for freeform windows.
+  ///   SubWindow-kind windows have no topmost control: tao logs an error and
+  ///   skips the call, leaving `is_always_on_top()` unchanged.
   // TODO: Unsupported in gtk4
   #[inline]
   pub fn set_always_on_top(&self, always_on_top: bool) {
@@ -1286,6 +1289,11 @@ impl Window {
   /// ## Platform-specific
   ///
   /// - **iOS / Android / macOS:** Unsupported.
+  /// - **OpenHarmony:** Effective on API 22+ PC/2in1 devices for UIAbility
+  ///   windows (root window `0` or an independent UIAbility window) via
+  ///   `setMissionWindowIcon`; `None` restores the packaged Ability icon.
+  ///   Skipped with a warning for SubWindow-kind windows, older APIs,
+  ///   non-PC/2in1 device forms, or non-square / oversized (> 1024 px) icons.
   ///
   /// On Windows, this sets `ICON_SMALL`. The base size for a window icon is 16x16, but it's
   /// recommended to account for screen scaling and pick a multiple of that, i.e. 32x32.
@@ -1487,6 +1495,8 @@ impl Window {
   ///
   /// - **macOS:** May prevent the button release event to be triggered.
   /// - **iOS / Android:** Always returns an [`ExternalError::NotSupported`].
+  /// - **OpenHarmony:** Always returns an [`ExternalError::NotSupported`]
+  ///   (`startMoving` can only be triggered from ArkTS touch handling).
   #[inline]
   pub fn drag_window(&self) -> Result<(), ExternalError> {
     self.window.drag_window()

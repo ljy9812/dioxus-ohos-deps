@@ -30,8 +30,6 @@ pub(crate) struct CreationInput {
   pub visible: bool,
   /// Preferred color theme (`"dark"` or `"light"`).
   pub preferred_theme: Option<String>,
-  /// Presence indicates a window icon was requested (unsupported on OHOS).
-  pub window_icon: Option<()>,
 }
 
 /// Normalized creation attributes applied by the OHOS creation seed.
@@ -53,8 +51,6 @@ pub(crate) struct CreationPlan {
   pub visible: bool,
   /// Preferred color theme (`"dark"` or `"light"`).
   pub preferred_theme: Option<String>,
-  /// True when a window icon was requested and must be ignored with a warning.
-  pub icon_ignored: bool,
 }
 
 /// Maps the OHOS creation input onto the normalized creation plan.
@@ -72,8 +68,130 @@ pub(crate) fn creation_plan(input: &CreationInput) -> CreationPlan {
     focusable: input.focusable,
     visible: input.visible,
     preferred_theme: input.preferred_theme.clone(),
-    icon_ignored: input.window_icon.is_some(),
   }
+}
+
+/// RGBA pixels for a window icon (row-major, 4 bytes per pixel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IconPixels {
+  /// Raw RGBA bytes.
+  pub rgba: Vec<u8>,
+  /// Icon width in pixels.
+  pub width: u32,
+  /// Icon height in pixels.
+  pub height: u32,
+}
+
+/// Maximum supported window icon edge length in pixels.
+pub(crate) const WINDOW_ICON_MAX_SIZE: u32 = 1024;
+/// Skip reason when the window has no platform window id.
+pub(crate) const WINDOW_ICON_NO_WINDOW_ID_REASON: &str = "set_window_icon: no window id";
+/// Skip reason when the window is not a UIAbility window.
+pub(crate) const WINDOW_ICON_SUBWINDOW_REASON: &str = "Window icons require a UIAbility window";
+/// Skip reason when the device is not API 22+ desktop (PC/2in1).
+pub(crate) const WINDOW_ICON_API_REASON: &str = "Runtime window icons require API 22+ on PC/2in1";
+/// Skip reason when the icon pixels are not square RGBA.
+pub(crate) const WINDOW_ICON_SQUARE_REASON: &str = "Window icon requires square RGBA pixels";
+/// Skip reason when the icon size is zero or exceeds the maximum.
+pub(crate) const WINDOW_ICON_SIZE_REASON: &str =
+  "Window icon requires square RGBA pixels up to 1024";
+
+/// Decision for `set_window_icon` on OHOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WindowIconPlan {
+  /// Dispatch a `WindowIconRequest` to the ArkTS bridge.
+  Request {
+    /// Target window id.
+    window_id: i64,
+    /// Raw RGBA bytes (empty when restoring the default icon).
+    rgba: Vec<u8>,
+    /// Square icon edge in pixels (`0` restores the default ability icon).
+    size: u32,
+  },
+  /// Skip the request with a warning carrying this reason.
+  Skip(&'static str),
+}
+
+/// Plans the OHOS `set_window_icon` request.
+///
+/// `icon == None` restores the packaged Ability icon by sending `size == 0`
+/// (requires a valid window id, a UIAbility window and API 22+ PC/2in1).
+pub(crate) fn window_icon_plan(
+  window_id: Option<i64>,
+  is_ui_ability_window: bool,
+  api: i32,
+  is_desktop_form: bool,
+  icon: Option<IconPixels>,
+) -> WindowIconPlan {
+  let window_id = match window_id {
+    Some(id) => id,
+    None => return WindowIconPlan::Skip(WINDOW_ICON_NO_WINDOW_ID_REASON),
+  };
+  if !is_ui_ability_window {
+    return WindowIconPlan::Skip(WINDOW_ICON_SUBWINDOW_REASON);
+  }
+  if api < 22 || !is_desktop_form {
+    return WindowIconPlan::Skip(WINDOW_ICON_API_REASON);
+  }
+  match icon {
+    None => WindowIconPlan::Request {
+      window_id,
+      rgba: Vec::new(),
+      size: 0,
+    },
+    Some(pixels) => {
+      if pixels.width != pixels.height {
+        return WindowIconPlan::Skip(WINDOW_ICON_SQUARE_REASON);
+      }
+      if pixels.width == 0 || pixels.width > WINDOW_ICON_MAX_SIZE {
+        return WindowIconPlan::Skip(WINDOW_ICON_SIZE_REASON);
+      }
+      let expected = (pixels.width as usize) * (pixels.width as usize) * 4;
+      if pixels.rgba.len() != expected {
+        return WindowIconPlan::Skip(WINDOW_ICON_SQUARE_REASON);
+      }
+      WindowIconPlan::Request {
+        window_id,
+        rgba: pixels.rgba,
+        size: pixels.width,
+      }
+    }
+  }
+}
+
+/// Skip reason when `set_always_on_top` has no window id.
+pub(crate) const ALWAYS_ON_TOP_NO_WINDOW_ID_REASON: &str = "set_always_on_top: no window id";
+/// Error reason when `set_always_on_top` targets a SubWindow-kind window.
+pub(crate) const ALWAYS_ON_TOP_SUBWINDOW_REASON: &str = "setWindowTopmostForWindow requires a UIAbility window on OHOS (SubWindow-kind windows have no topmost control)";
+
+/// Decision for `set_always_on_top` on OHOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlwaysOnTopPlan {
+  /// Window id present and UIAbility window: record intent and dispatch.
+  Dispatch,
+  /// Window id missing: skip without dispatching.
+  SkipNoWindowId,
+  /// SubWindow-kind window: log an error and skip (no intent bit, no dispatch).
+  SkipSubWindow,
+}
+
+/// Plans the OHOS `set_always_on_top` operation.
+pub(crate) fn always_on_top_plan(
+  window_id: Option<i64>,
+  is_ui_ability_window: bool,
+) -> AlwaysOnTopPlan {
+  match (window_id, is_ui_ability_window) {
+    (None, _) => AlwaysOnTopPlan::SkipNoWindowId,
+    (Some(_), true) => AlwaysOnTopPlan::Dispatch,
+    (Some(_), false) => AlwaysOnTopPlan::SkipSubWindow,
+  }
+}
+
+/// Result for `drag_window` on OHOS: the platform exposes no window-drag API.
+pub(crate) fn drag_window_result() -> Result<(), crate::error::ExternalError> {
+  Err(crate::error::ExternalError::NotSupported(
+    crate::error::NotSupportedError::new(),
+  ))
 }
 
 /// Seeds the window title cache from the builder title.
@@ -390,16 +508,6 @@ mod tests {
   }
 
   #[test]
-  fn creation_plan_records_icon_ignore() {
-    let with_icon = CreationInput {
-      window_icon: Some(()),
-      ..Default::default()
-    };
-    assert!(creation_plan(&with_icon).icon_ignored);
-    assert!(!creation_plan(&CreationInput::default()).icon_ignored);
-  }
-
-  #[test]
   fn title_cache_seeded_from_builder() {
     assert_eq!(
       initial_title_cache(Some("My App")),
@@ -684,5 +792,221 @@ mod tests {
     assert_eq!(sanitize_size(0, 0), (1, 1));
     assert_eq!(sanitize_size(800, 0), (800, 1));
     assert_eq!(sanitize_size(0, 600), (1, 600));
+  }
+
+  #[test]
+  fn drag_window_result_is_not_supported() {
+    let error = drag_window_result().expect_err("drag_window must report NotSupported");
+    assert!(matches!(
+      error,
+      crate::error::ExternalError::NotSupported(_)
+    ));
+    assert_eq!(
+      error.to_string(),
+      "the requested operation is not supported by Tao"
+    );
+  }
+
+  #[test]
+  fn window_icon_plan_dispatches_square_rgba() {
+    let plan = window_icon_plan(
+      Some(0),
+      true,
+      22,
+      true,
+      Some(IconPixels {
+        rgba: vec![255; 16],
+        width: 2,
+        height: 2,
+      }),
+    );
+    assert_eq!(
+      plan,
+      WindowIconPlan::Request {
+        window_id: 0,
+        rgba: vec![255; 16],
+        size: 2,
+      }
+    );
+    let big = window_icon_plan(
+      Some(0),
+      true,
+      22,
+      true,
+      Some(IconPixels {
+        rgba: vec![0; 512 * 512 * 4],
+        width: 512,
+        height: 512,
+      }),
+    );
+    assert_eq!(
+      big,
+      WindowIconPlan::Request {
+        window_id: 0,
+        rgba: vec![0; 512 * 512 * 4],
+        size: 512,
+      }
+    );
+  }
+
+  #[test]
+  fn window_icon_plan_none_restores_default() {
+    assert_eq!(
+      window_icon_plan(Some(0), true, 22, true, None),
+      WindowIconPlan::Request {
+        window_id: 0,
+        rgba: Vec::new(),
+        size: 0,
+      }
+    );
+  }
+
+  #[test]
+  fn window_icon_plan_skips_sub_window() {
+    assert_eq!(
+      window_icon_plan(Some(3), false, 22, true, None),
+      WindowIconPlan::Skip(WINDOW_ICON_SUBWINDOW_REASON)
+    );
+    assert_eq!(
+      WINDOW_ICON_SUBWINDOW_REASON,
+      "Window icons require a UIAbility window"
+    );
+  }
+
+  #[test]
+  fn window_icon_plan_skips_old_api_or_non_desktop() {
+    assert_eq!(
+      window_icon_plan(Some(0), true, 21, true, None),
+      WindowIconPlan::Skip(WINDOW_ICON_API_REASON)
+    );
+    assert_eq!(
+      window_icon_plan(Some(0), true, 22, false, None),
+      WindowIconPlan::Skip(WINDOW_ICON_API_REASON)
+    );
+    assert_eq!(
+      WINDOW_ICON_API_REASON,
+      "Runtime window icons require API 22+ on PC/2in1"
+    );
+  }
+
+  #[test]
+  fn window_icon_plan_skips_non_square_or_oversized() {
+    assert_eq!(
+      window_icon_plan(
+        Some(0),
+        true,
+        22,
+        true,
+        Some(IconPixels {
+          rgba: vec![0; 2 * 1 * 4],
+          width: 2,
+          height: 1,
+        })
+      ),
+      WindowIconPlan::Skip(WINDOW_ICON_SQUARE_REASON)
+    );
+    assert_eq!(
+      window_icon_plan(
+        Some(0),
+        true,
+        22,
+        true,
+        Some(IconPixels {
+          rgba: Vec::new(),
+          width: 1025,
+          height: 1025,
+        })
+      ),
+      WindowIconPlan::Skip(WINDOW_ICON_SIZE_REASON)
+    );
+    assert_eq!(
+      window_icon_plan(
+        Some(0),
+        true,
+        22,
+        true,
+        Some(IconPixels {
+          rgba: Vec::new(),
+          width: 2048,
+          height: 2048,
+        })
+      ),
+      WindowIconPlan::Skip(WINDOW_ICON_SIZE_REASON)
+    );
+    assert_eq!(
+      window_icon_plan(
+        Some(0),
+        true,
+        22,
+        true,
+        Some(IconPixels {
+          rgba: vec![0; 15],
+          width: 2,
+          height: 2,
+        })
+      ),
+      WindowIconPlan::Skip(WINDOW_ICON_SQUARE_REASON)
+    );
+    assert_eq!(
+      window_icon_plan(
+        Some(0),
+        true,
+        22,
+        true,
+        Some(IconPixels {
+          rgba: Vec::new(),
+          width: 0,
+          height: 0,
+        })
+      ),
+      WindowIconPlan::Skip(WINDOW_ICON_SIZE_REASON)
+    );
+    assert!(WINDOW_ICON_SQUARE_REASON.contains("square RGBA pixels"));
+  }
+
+  #[test]
+  fn window_icon_plan_skips_missing_window_id() {
+    assert_eq!(
+      window_icon_plan(None, true, 22, true, None),
+      WindowIconPlan::Skip(WINDOW_ICON_NO_WINDOW_ID_REASON)
+    );
+    assert_eq!(
+      WINDOW_ICON_NO_WINDOW_ID_REASON,
+      "set_window_icon: no window id"
+    );
+  }
+
+  #[test]
+  fn always_on_top_plan_dispatches_uiability() {
+    assert_eq!(
+      always_on_top_plan(Some(0), true),
+      AlwaysOnTopPlan::Dispatch
+    );
+  }
+
+  #[test]
+  fn always_on_top_plan_skips_sub_window() {
+    assert_eq!(
+      always_on_top_plan(Some(3), false),
+      AlwaysOnTopPlan::SkipSubWindow
+    );
+    assert!(ALWAYS_ON_TOP_SUBWINDOW_REASON.contains("setWindowTopmostForWindow"));
+    assert!(ALWAYS_ON_TOP_SUBWINDOW_REASON.contains("UIAbility"));
+  }
+
+  #[test]
+  fn always_on_top_plan_skips_missing_window_id() {
+    assert_eq!(
+      always_on_top_plan(None, true),
+      AlwaysOnTopPlan::SkipNoWindowId
+    );
+    assert_eq!(
+      always_on_top_plan(None, false),
+      AlwaysOnTopPlan::SkipNoWindowId
+    );
+    assert_eq!(
+      ALWAYS_ON_TOP_NO_WINDOW_ID_REASON,
+      "set_always_on_top: no window id"
+    );
   }
 }

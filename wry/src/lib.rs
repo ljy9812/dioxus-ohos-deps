@@ -627,17 +627,22 @@ struct WebViewAttributes<'a> {
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   /// - **OHOS**: passed through as the webview's keyboard zoom-hotkey policy.
-  ///   It controls whether the host accelerator matcher consumes Ctrl+/-/0
-  ///   before the page sees them. ArkWeb's own Ctrl combo zoom is pinned off
-  ///   on API 22+ for every webview built through wry's builder
-  ///   (`zoomControlAccess(false)`), so letting the keys reach a page that
-  ///   also runs a page-level handler does not stack engine zoom with that
-  ///   handler's zoom; APIs below 22 keep the engine path (known limitation).
-  ///   Pinch zoom is not gated by
-  ///   this flag on OHOS. The flag is sent for every created webview (never
-  ///   omitted), and the accelerator matcher keys on the whole window: a
-  ///   webview created later on the same window overwrites the window-level
-  ///   policy with its own flag (last-writer-wins).
+  ///   It controls whether the host key interceptor consumes Ctrl+/-/0 before
+  ///   the page sees them. ArkWeb's own Ctrl combo zoom is disabled on API
+  ///   22+ for every webview built through wry's builder
+  ///   (`zoomControlAccess(false)`, a property only available from API 22).
+  ///   On API 15–21 that property does not exist, so the engine's Ctrl combo
+  ///   zoom cannot be disabled from the application: with the flag on the
+  ///   keys reach both the page (where a host-provided handler or polyfill
+  ///   zooms by absolute targets) and ArkWeb (whose relative engine steps can
+  ///   stack with those absolute targets). Pinch zoom is not gated by this
+  ///   flag on OHOS. The flag is sent for every created webview (never
+  ///   omitted) and is kept per controller: each webview in a window retains
+  ///   its own flag, the active policy follows the focused controller, and
+  ///   when a controller is removed the policy falls back to a remaining
+  ///   attached controller's own flag (or, when no attached sibling remains,
+  ///   to the default policy; the per-window binding is disposed when no
+  ///   sibling remains at all).
   pub zoom_hotkeys_enabled: bool,
 
   /// Whether load the provided html string to [`WebView`].
@@ -1412,13 +1417,16 @@ impl<'a> WebViewBuilder<'a> {
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10865-prerelease>
   ///
   /// - **OHOS**: gestures are never gated (no WebView2-style best-effort
-  ///   limitation); the flag only controls whether the accelerator matcher
+  ///   limitation); the flag only controls whether the host key interceptor
   ///   consumes Ctrl+/-/0. With the flag on the key events reach the page,
-  ///   where a host-provided page handler may zoom; with it off the matcher
-  ///   consumes the combos and the page sees nothing. ArkWeb's own combo
-  ///   zoom is pinned off on API 22+ for every webview built through wry's
-  ///   builder; older APIs keep the engine path and may stack it on top of a
-  ///   page-side handler.
+  ///   where a host-provided page handler may zoom; with it off the
+  ///   interceptor consumes the combos and the page sees nothing. ArkWeb's
+  ///   own Ctrl combo zoom is disabled on API 22+ for every webview built
+  ///   through wry's builder (`zoomControlAccess(false)`). That property is
+  ///   only available from API 22: on API 15–21 the engine's Ctrl combo zoom
+  ///   cannot be disabled from the application, so with the flag on its
+  ///   relative engine steps can stack with the page handler's (polyfill's)
+  ///   absolute zoom targets.
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   pub fn with_hotkeys_zoom(mut self, zoom: bool) -> Self {
@@ -2478,9 +2486,10 @@ impl WebView {
   /// ## Platform-specific
   ///
   /// - **Android**: Not supported.
-  /// - **OpenHarmony**: Not supported (a logged no-op returning `Ok(())`).
-  ///   ArkWeb's cookie manager (`@ohos.web.webview`) exposes only fetch /
-  ///   config / bulk-clear (all cookies or all session cookies) APIs and no
+  /// - **OpenHarmony**: Not supported. Returns
+  ///   `Error::OpenHarmonyWebviewError` with a stable message. ArkWeb's
+  ///   cookie manager (`@ohos.web.webview`) exposes only fetch / config /
+  ///   bulk-clear (all cookies or all session cookies) APIs and no
   ///   single-cookie deletion, and the webview bridge exposes no action for
   ///   one; wry deliberately does not fall back to a bulk clear, since
   ///   deleting cookies the caller did not ask for is not acceptable.
@@ -2765,9 +2774,10 @@ impl WebView {
   /// ## Platform-specific:
   ///
   /// - **Android**: Not implemented.
-  /// - **OpenHarmony**: Not implemented (the bridge exposes no
-  ///   blur/parent-focus op). The call is a no-op that leaves focus where it
-  ///   is -- it does NOT focus the webview.
+  /// - **OpenHarmony**: Not supported. Returns
+  ///   `Error::OpenHarmonyWebviewError` with a stable message (the bridge
+  ///   exposes no blur or parent-focus operation); no focus change is
+  ///   dispatched, so the call does NOT focus the webview.
   pub fn focus_parent(&self) -> Result<()> {
     self.webview.focus_parent()
   }

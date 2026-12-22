@@ -39,152 +39,69 @@ fn sync_app() -> Option<OpenHarmonyApp> {
 }
 
 /// N-API main-thread `Env` captured from the embedding runtime's NAPI init
-/// entry, paired with the bridge session generation it was recorded for.
-/// `openharmony-ability` #150 removed the process-global thread-local env
-/// helper, so the runtime publishes the main-thread `Env` here for wry's
-/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]). The pointer
-/// and generation live in one mutex so reading the env and validating its
-/// generation cannot interleave with a concurrent [`set_ohos_env`].
-struct MainThreadEnv {
-  raw: usize,
-  generation: u64,
-}
+/// entry. `openharmony-ability` #150 removed the process-global thread-local
+/// env helper, so the runtime publishes the main-thread `Env` here for wry's
+/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]).
+///
+/// The pointer is deliberately not tied to a bridge session generation: this
+/// relies on the ArkTS module runtime keeping the same N-API `Env` across
+/// Ability sessions in one process, and `openharmony-ability` validates the
+/// env on every main-thread sync call (`BridgeMainThread::call_sync` in
+/// `crates/ability/src/bridge/runtime.rs` rejects an env whose raw pointer
+/// differs from the live endpoint's `owner_env`), so a pointer from a foreign
+/// env fails the bridge call instead of reaching the wrong session. The last
+/// [`set_ohos_env`] call wins.
+static MAIN_THREAD_ENV: Mutex<Option<usize>> = Mutex::new(None);
 
-static MAIN_THREAD_ENV: Mutex<Option<MainThreadEnv>> = Mutex::new(None);
-
-/// Edge-trigger latch for the missing/stale-env warning in
+/// Edge-trigger latch for the missing-env warning in
 /// [`refresh_url_cache_from_bridge`]: warn once per failure streak and reset
-/// as soon as a usable env is seen again, so a session without a usable env
-/// does not log a warning on every `url()` call while a later failure streak
-/// still warns.
+/// as soon as an env is available again, so a runtime that never publishes an
+/// env does not log a warning on every `url()` call while a later failure
+/// streak still warns.
 static ENV_WARN_LATCHED: AtomicBool = AtomicBool::new(false);
 
-/// First bridge session generation claimed in a process
-/// (`openharmony-ability` initializes its session-generation counter to 1).
-/// A zero-generation env was published before any session existed and may bind
-/// only to this first session; a later live generation means at least one full
-/// session already came and went after publication, so the env is stale.
-const FIRST_SESSION_GENERATION: u64 = 1;
-
-/// Whether an env generation recorded as `stored` is usable against `live`:
-/// a non-zero stored generation is accepted only when it equals the live
-/// session's generation; a zero stored generation was recorded before any
-/// session existed, is accepted while no session exists yet (`(0, None)`,
-/// intentional so a main thread that publishes its env during NAPI init keeps
-/// it until the first bridge session starts), and binds only to the first
-/// session generation ([`FIRST_SESSION_GENERATION`]). A zero stored generation
-/// is rejected once a later session generation is live: a session has started
-/// and ended since the env was published, so the env may belong to that
-/// earlier session and must not be handed to the current one.
-fn env_matches_session(stored: &mut u64, live: Option<u64>) -> bool {
-  if *stored == 0 {
-    match live {
-      None => true,
-      Some(live) if live == FIRST_SESSION_GENERATION => {
-        *stored = live;
-        true
-      }
-      Some(_) => false,
-    }
-  } else {
-    matches!(live, Some(live) if live == *stored)
-  }
-}
-
-#[cfg(test)]
-mod env_session_tests {
-  use super::env_matches_session;
-
-  #[test]
-  fn env_matches_session_binds_zero_generation_only_to_first_session() {
-    let mut stored = 0;
-    assert!(env_matches_session(&mut stored, None));
-    assert_eq!(stored, 0);
-
-    // Binding to the first (and only valid) session generation succeeds.
-    let mut stored = 0;
-    assert!(env_matches_session(&mut stored, Some(1)));
-    assert_eq!(stored, 1);
-    assert!(env_matches_session(&mut stored, Some(1)));
-    assert!(!env_matches_session(&mut stored, Some(2)));
-    assert!(!env_matches_session(&mut stored, None));
-
-    // A later generation means an earlier session already ended after the env
-    // was published: the zero-generation env stays unbound and is rejected.
-    let mut stored = 0;
-    assert!(!env_matches_session(&mut stored, Some(5)));
-    assert_eq!(stored, 0);
-    assert!(env_matches_session(&mut stored, None));
-  }
-
-  #[test]
-  fn env_matches_session_rejects_mismatched_generation() {
-    let mut stored = 5;
-    assert!(env_matches_session(&mut stored, Some(5)));
-    assert_eq!(stored, 5);
-    assert!(!env_matches_session(&mut stored, Some(9)));
-    assert!(!env_matches_session(&mut stored, None));
-    assert_eq!(stored, 5);
-  }
-}
-
 /// Records the N-API main-thread `Env` for wry's synchronous bridge calls
-/// (`url()` refresh through the main-thread sync bridge) and binds it to the
-/// currently active bridge session generation (0 when no session exists yet;
-/// a zero-generation env then binds only to the first session that appears,
-/// never to a later one).
+/// (`url()` refresh through the main-thread sync bridge).
 ///
-/// Call this from the embedding runtime's NAPI initialization entry on every
-/// session start, AFTER the bridge session for that Ability has begun (the
-/// session generation is assigned by `begin_bridge_session`; an embedder that
-/// publishes its env earlier while a later session is starting would stamp it
-/// with generation 0, which only binds to the first session). An `Env`
-/// belongs to one Ability session, and
-/// [`main_thread_env`] rejects a stored env whose non-zero generation no
-/// longer matches the active session, as well as a zero-generation env once a
-/// session after the first is live (a session ended between publication and
-/// use, so the pointer may belong to that earlier session). An env recorded
-/// before any session exists is accepted while no session exists yet and binds
-/// to the first session (`generation == 1`). Without a valid env, `url()` on
-/// the main thread logs a one-shot warning per failure streak and returns its
-/// cached value instead of refreshing through the bridge. The env is
-/// process-global (one app per process, matching [`set_ohos_app`]).
+/// Call this from the embedding runtime's NAPI initialization entry. There is
+/// no per-session ordering requirement and no need to re-publish on a rebuilt
+/// Ability session, relying on the ArkTS module runtime reusing the same
+/// N-API `Env` for every session in the process. `openharmony-ability`'s
+/// `BridgeMainThread::call_sync` (`crates/ability/src/bridge/runtime.rs`)
+/// checks the supplied env's raw pointer against the live session endpoint's
+/// `owner_env` on each call (a foreign pointer is rejected with an explicit
+/// error). Calling
+/// `set_ohos_env` again simply replaces the stored pointer. Without a
+/// published env, `url()` on the main thread logs a one-shot warning per
+/// failure streak and returns its cached value instead of refreshing through
+/// the bridge. The env is process-global (one app per process, matching
+/// [`set_ohos_app`]).
 pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
   let raw = env.raw() as usize;
   let mut slot = MAIN_THREAD_ENV
     .lock()
     .unwrap_or_else(|poisoned| poisoned.into_inner());
-  let generation = live_bridge_generation().unwrap_or(0);
-  *slot = Some(MainThreadEnv { raw, generation });
-  // A fresh env ends any earlier missing/stale-env failure streak, even if no
+  *slot = Some(raw);
+  // A fresh env ends any earlier missing-env failure streak, even if no
   // `url()` refresh observes it before the next failure.
   ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
 }
 
-/// Generation of the currently active bridge session, if any.
-fn live_bridge_generation() -> Option<u64> {
-  sync_app()
-    .and_then(|app| app.bridge().ok())
-    .map(|bridge| bridge.session_generation())
-}
-
-/// Returns the stored main-thread `Env` only when it belongs to the live
-/// bridge session: the N-API `Env` is per Ability session, so a pointer from
-/// a previous session must not be handed to the current bridge. A stored
-/// generation of 0 (recorded before any session existed) is returned and
-/// lazily bound to the live session; see [`env_matches_session`].
+/// Returns the published main-thread `Env`, if any. Whether the pointer
+/// belongs to the live bridge session is validated by the ability: the
+/// `owner_env` check inside `BridgeMainThread::call_sync`
+/// (`crates/ability/src/bridge/runtime.rs`) behind the
+/// `OpenHarmonyApp::with_main_thread_bridge` accessor
+/// (`crates/ability/src/app/session.rs`) on the sync call itself.
 fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
-  let mut slot = MAIN_THREAD_ENV
+  let slot = MAIN_THREAD_ENV
     .lock()
     .unwrap_or_else(|poisoned| poisoned.into_inner());
-  let entry = slot.as_mut()?;
-  let live = live_bridge_generation();
-  if !env_matches_session(&mut entry.generation, live) || entry.raw == 0 {
+  let raw = (*slot)?;
+  if raw == 0 {
     return None;
   }
-  Some(openharmony_ability::napi_ohos::Env::from_raw(
-    entry.raw as *mut _,
-  ))
+  Some(openharmony_ability::napi_ohos::Env::from_raw(raw as *mut _))
 }
 
 /// Sets up the synchronous webview bridge used by the main-thread `url()`
@@ -192,12 +109,18 @@ fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
 /// the app handle for later sync calls and thread classification. Call once
 /// during OHOS app setup — mirrors `tray_icon::set_ohos_app`.
 ///
-/// The ArkTS counterpart (`WebviewSyncPlugin`) must be present in the host
-/// Ability's `bridgePlugins` list; without it a main-thread URL read fails with
-/// an explicit bridge error, which [`refresh_url_cache_from_bridge`] logs and
-/// absorbs (the cached URL is kept). Cookie reads use the native ArkWeb
-/// `CookieManager` directly rather than the bridge. The app handle is also what
-/// tells wry whether the caller runs on the main thread.
+/// The ArkTS counterpart (`WebviewSyncPlugin`) MUST be present in the host
+/// Ability's `bridgePlugins` list before the Ability session initializes.
+/// `set_ohos_app` registers the `ohos.webview-sync` Rust plugin
+/// unconditionally; when the host does not declare the matching ArkTS
+/// factory, `BridgePluginManager.configure` throws ("Rust bridge plugin
+/// 'ohos.webview-sync' has no matching ArkTS factory in
+/// NativeAbility.bridgePlugins"), which turns into a failure of the whole
+/// Ability session initialization — not merely a later URL read. Embedders
+/// upgrading from the old `WebviewCookiePlugin` / `ohos.webview-url` sync
+/// plugin must add `WebviewSyncPlugin` to `bridgePlugins`. Cookie reads use
+/// the native ArkWeb `CookieManager` directly rather than the bridge. The app
+/// handle is also what tells wry whether the caller runs on the main thread.
 ///
 /// Also call [`set_ohos_env`] from the NAPI initialization entry so the
 /// main-thread sync `url()` refresh can reach the bridge.
@@ -511,9 +434,9 @@ fn ohos_main_thread_status() -> MainThreadStatus {
 /// main thread -- the MainThreadSync bridge contract (`with_main_thread_bridge`
 /// is a re-entrant direct call, so there is no timeout construct on this path
 /// at all: zero recv_timeout, zero block_on). Any failure -- sync app not
-/// registered, main-thread Env missing or belonging to a previous session
-/// (logged as a warning), bridge error -- keeps the cached value: `url()`
-/// never fails just because the sync bridge does.
+/// registered, main-thread Env missing (logged as a warning), bridge error
+/// (including the ability's `owner_env` rejection of a foreign env) -- keeps
+/// the cached value: `url()` never fails just because the sync bridge does.
 fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
   let Some(app) = sync_app() else {
     log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
@@ -525,14 +448,14 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
   let Some(env) = main_thread_env() else {
     if !ENV_WARN_LATCHED.swap(true, Ordering::Relaxed) {
       log::warn!(
-        "[wry] url(): main-thread N-API Env missing or from a previous session (call wry::set_ohos_env from the NAPI init entry on every session start); keeping cached url"
+        "[wry] url(): main-thread N-API Env missing (call wry::set_ohos_env from the NAPI init entry); keeping cached url"
       );
     } else {
-      log::debug!("[wry] url(): main-thread N-API Env still missing or stale, keeping cached url");
+      log::debug!("[wry] url(): main-thread N-API Env still missing, keeping cached url");
     }
     return;
   };
-  // The env is usable again, so any later missing/stale-env failure is a new
+  // An env is available again, so any later missing-env failure is a new
   // streak and should warn once more.
   ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
   match app.get_url_sync(&env, webview_id) {
@@ -597,8 +520,6 @@ use crate::util::Counter;
 pub type OhosWebviewHandle = WebviewHandle;
 
 static COUNTER: Counter = Counter::new();
-/// Process-level monotonic sequence for print temp PDF file names.
-static PRINT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ─── SendSyncBox: unsafe wrapper for non-Send wry handlers ──────────────────────
 
@@ -819,65 +740,400 @@ enum PendingOp {
   ClearDevtools(Arc<AtomicBool>),
 }
 
-/// Review #41: settle window for the orphaned print-temp sweep below, in
-/// seconds past the create-pdf OR print failure that scheduled it (review
-/// W29-13 added the print arm). The ArkTS `create-pdf` operation is
-/// NOT cancelled by the bridge timeout (JS has no cooperative cancellation),
-/// and its `openSync(CREATE|TRUNC)` RE-CREATES the file after an immediate
-/// delete — so the sweep must wait for the in-flight write to settle. The
-/// 60s heavy-action budget (companion `snapshot_call_options`,
-/// plugin-webview) has already elapsed when this runs only on the TIMEOUT
-/// path (180s total there); an ArkTS quick `success:false` — or a failure
-/// that surfaces before the call even runs — fires at ~t=0, so its sweep
-/// runs ~120s past the failure. 120s in both shapes leaves a
-/// generous margin for the still-running ArkTS write before the sweep.
+/// Sweep delay for a `wry_print_*.pdf` temp file that was never opened in a
+/// print dialog: a failed `create-pdf` call (no dialog or print job exists, so
+/// no print-state event will ever arrive) or an unused temp file from a print
+/// skipped because the webview already had an in-flight print. The ArkTS
+/// `create-pdf` operation is NOT cancelled by the
+/// bridge timeout (JS has no cooperative cancellation), and it writes
+/// `${path}.tmp.<ts>.<seq>` then commits with `renameSync(tempPath, path)` —
+/// so a late commit RE-CREATES `path` after an immediate delete and the sweep
+/// must wait for the in-flight write to settle. The 60s heavy-action budget
+/// (companion `snapshot_call_options`, plugin-webview) has already elapsed
+/// when this runs only on the TIMEOUT path (180s total there); an ArkTS quick
+/// `success:false` — or a failure that surfaces before the call even runs —
+/// fires at ~t=0, so its sweep runs ~120s past the failure. 120s in both
+/// shapes leaves a generous margin for the still-running ArkTS write before
+/// the sweep.
 const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 
-/// Review #41: best-effort delayed sweep for the `wry_print_*.pdf` temp file
-/// of a FAILED `create-pdf` step or a FAILED `print` step (review W29-13
-/// added the print arm: a print that fails before the ArkTS `printPdf` body
-/// runs never reaches printPdf's own `unlinkSync`). The ArkTS-side
-/// `unlinkSync` lives only in
-/// `printPdf`'s cleanup, and `printPdf` is only reached by the "print" action
-/// — which the failed-create-pdf arm skips — so without this sweep a
-/// create_pdf failure (including the bridge's 60s timeout) leaves the temp
-/// file in the sandbox forever: the ArkTS op is not cancelled by the timeout
-/// and still writes the file afterwards, with nobody left to delete it.
-///
-/// Race constraint (disclosed): because that late ArkTS write RE-CREATES the
-/// file after any earlier delete, an immediate sweep would be undone — hence
-/// the delayed sweep ([`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically
-/// slow ArkTS write that settles AFTER the sweep can still recreate the file
-/// and leak it; that residual window is accepted rather than guarded (a
-/// callback-chained cleanup would need a new bridge API). The sweep is
-/// best-effort: NotFound is success, any other removal error is logged at
-/// debug level only.
-fn schedule_print_temp_cleanup(path: &str) {
-  let path = path.to_string();
-  let spawned = std::thread::Builder::new()
-    .name("wry-print-temp-cleanup".into())
-    .spawn(move || {
-      std::thread::sleep(std::time::Duration::from_secs(
-        PRINT_TEMP_CLEANUP_DELAY_SECS,
-      ));
-      match std::fs::remove_file(&path) {
-        Ok(()) => {
-          log::debug!("[wry] removed orphaned print temp file: {}", path);
-        }
-        // The ArkTS op failed without writing anything (or another sweep got
-        // there first) — nothing to clean.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-          log::debug!(
-            "[wry] failed to remove orphaned print temp file '{}': {}",
-            path,
-            e
-          );
-        }
+/// How long a registration counts as an in-flight print. Mirrors the
+/// ability's fixed 120s `PrintTask` listener hold (`WebviewMedia.ets`): the
+/// ability's print coordinator starts that timer when `print.print` resolves
+/// inside `printPdf` (after `handle.print` reached the ability and before it
+/// returns), drops the print task listeners after the hold, emits no terminal
+/// print-state event, and accepts a new print for the same webview. A
+/// registration at or past this age is stale — it no longer blocks a new
+/// print and no longer shields its temp file from sweeps. The ability timer
+/// and the registration expiry can skew by the bridge round-trip, so a print
+/// accepted just before expiry can still be refused by the ability; that
+/// surfaces as a `handle.print` error and its own registration is cleaned up
+/// there.
+const PRINT_TEMP_REGISTRATION_HOLD_SECS: u64 = 120;
+
+/// Extra delay past [`PRINT_TEMP_REGISTRATION_HOLD_SECS`] before the expiry
+/// sweep of a registration that never received a terminal print-state event
+/// runs. The sweep is armed when `handle.print` returns `Ok` (after the
+/// ability started its `PrintTask` hold timer), so the grace keeps the sweep
+/// strictly behind that timer. The expiry sweep only drops the registry entry
+/// (so a later print for the same webview is not blocked); it does not delete
+/// the temp file — see [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`].
+const PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS: u64 = 5;
+
+/// Backstop delay before a temp file that may still be open in the system
+/// print dialog is deleted. The ability's 120s hold only drops its
+/// `PrintTask` listeners; it does not close the dialog or cancel the task, and
+/// the system print UI keeps reading the PDF URI while the dialog stays open.
+/// The same applies to a webview disposed while its dialog is open, to a
+/// stale registration replaced by a newer print, and to a `handle.print`
+/// failure that timed out before a late ArkTS `printPdf` opened the dialog.
+/// Such files are therefore kept for this much longer backstop (30 minutes).
+/// A terminal print-state event (`succeed`/`fail`/`cancel`) deletes the file
+/// sooner only if it arrives while the registration is still present (before
+/// [`expire_print_temp`] drops it, about 125s after `handle.print` returned
+/// `Ok`); a terminal event arriving later finds no registration, and the
+/// backstop sweep deletes the file at the deadline.
+const PRINT_TEMP_DIALOG_BACKSTOP_SECS: u64 = 30 * 60;
+
+/// A registered print temp path and when its registration stops being live.
+struct PrintTempRegistration {
+  path: String,
+  expires_at: std::time::Instant,
+}
+
+fn print_temp_registration_is_live(
+  expires_at: std::time::Instant,
+  now: std::time::Instant,
+) -> bool {
+  now < expires_at
+}
+
+/// Build the temp PDF path for one `print()` call. The name includes the
+/// process id, a sanitized webview id, the millisecond timestamp and a
+/// process-wide sequence number so concurrent prints (including two webviews
+/// in the same millisecond) never share a temp file.
+fn print_temp_path(webview_id: &str) -> std::path::PathBuf {
+  static PRINT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+  let seq = PRINT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+  let millis = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis())
+    .unwrap_or(0);
+  let safe_id: String = webview_id
+    .chars()
+    .map(|c| {
+      if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+        c
+      } else {
+        '_'
       }
+    })
+    .collect();
+  std::env::temp_dir().join(format!(
+    "wry_print_{}_{}_{}_{}.pdf",
+    std::process::id(),
+    safe_id,
+    millis,
+    seq
+  ))
+}
+
+/// Temp PDF paths owned by in-flight print dialogs, keyed by webview id. A
+/// path is registered before `handle.print` so that a terminal print-state
+/// event (`succeed`/`fail`/`cancel`) arriving early can still find and delete
+/// it; only one print is tracked per webview while its registration is live
+/// (the ability refuses a concurrent print for the same webview). The registry
+/// entry is removed by the print-state callback, by
+/// [`unregister_print_temp`] when `handle.print` fails, by
+/// [`InnerWebView::dispose_child`], or by [`expire_print_temp`]. The ability
+/// drops its `PrintTask` listeners after a fixed 120s hold without emitting a
+/// terminal event, and reports success without registering listeners when
+/// `PrintTask` has no `.on`; such a registration ages out after
+/// [`PRINT_TEMP_REGISTRATION_HOLD_SECS`] (the expiry sweep armed by
+/// [`arm_print_temp_expiry`] drops the entry once the hold plus
+/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] has elapsed without a terminal
+/// event; later prints also replace it). Because the dialog may still be open
+/// after the hold, dropping the entry does not delete the file: the backstop
+/// sweep armed by [`arm_print_temp_expiry`] deletes it only after
+/// [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`], and a sweep never deletes a path that
+/// is still registered to a live registration.
+static PRINT_TEMP_PATHS: OnceLock<Mutex<HashMap<String, PrintTempRegistration>>> = OnceLock::new();
+
+fn print_temp_paths() -> &'static Mutex<HashMap<String, PrintTempRegistration>> {
+  PRINT_TEMP_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record `path` as the temp file owned by `webview_id`'s in-flight print.
+/// Returns `false` without touching the existing registration when
+/// `webview_id` already has a live in-flight print; the caller must clean up
+/// `path` itself in that case. A stale registration is replaced and its old
+/// temp file is handed to the backstop sweep (its dialog may still be open).
+/// The caller arms the expiry and backstop sweeps with
+/// [`arm_print_temp_expiry`] once `handle.print` returns `Ok`.
+fn register_print_temp(webview_id: &str, path: &str) -> bool {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let mut stale_path = None;
+  if let Some(existing) = map.get(webview_id) {
+    if print_temp_registration_is_live(existing.expires_at, std::time::Instant::now()) {
+      return false;
+    }
+    stale_path = Some(existing.path.clone());
+    map.remove(webview_id);
+  }
+  map.insert(
+    webview_id.to_string(),
+    PrintTempRegistration {
+      path: path.to_string(),
+      expires_at: std::time::Instant::now()
+        + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS),
+    },
+  );
+  drop(map);
+  if let Some(stale) = stale_path {
+    if stale != path {
+      log::debug!(
+        "[wry] replacing stale print registration for webview '{}'; scheduling backstop cleanup: {}",
+        webview_id,
+        stale
+      );
+      schedule_print_temp_backstop_cleanup(&stale);
+    }
+  }
+  true
+}
+
+/// Arm the expiry and backstop sweeps for `webview_id`'s successful
+/// `handle.print` call. Refreshes the registration deadline from this point —
+/// the ability started its own `PrintTask` hold timer while `handle.print`
+/// was in flight — spawns [`expire_print_temp`] for the hold plus
+/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] (drops the registry entry so a
+/// later print is not blocked, without touching the file), and spawns
+/// [`backstop_print_temp`] for [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] (deletes
+/// the file at the backstop deadline unless a newer print registered it live;
+/// the dialog may have been left open, and a terminal print-state event
+/// arriving after the expiry sweep dropped the entry finds no registration).
+/// Does nothing when the registration is already gone (a terminal print-state
+/// event arrived first, which already removed the temp file) or now belongs
+/// to a different path.
+fn arm_print_temp_expiry(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let Some(registration) = map.get_mut(webview_id) else {
+    return;
+  };
+  if registration.path != path {
+    return;
+  }
+  registration.expires_at =
+    std::time::Instant::now() + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS);
+  drop(map);
+  let webview_id = webview_id.to_string();
+  let path = path.to_string();
+  {
+    let webview_id = webview_id.clone();
+    let path = path.clone();
+    spawn_print_temp_sweep(
+      PRINT_TEMP_REGISTRATION_HOLD_SECS + PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS,
+      "wry-print-temp-expiry",
+      Box::new(move || expire_print_temp(&webview_id, &path)),
+    );
+  }
+  spawn_print_temp_sweep(
+    PRINT_TEMP_DIALOG_BACKSTOP_SECS,
+    "wry-print-temp-backstop",
+    Box::new(move || backstop_print_temp(&webview_id, &path)),
+  );
+}
+
+/// Expiry sweep for a registration that received no terminal print-state
+/// event: drop the registry entry if it still belongs to `path` and is past
+/// its hold. The temp file itself is kept — the ability's hold does not close
+/// the print dialog — and is left to [`backstop_print_temp`].
+fn expire_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map.get(webview_id).is_some_and(|registration| {
+    registration.path == path
+      && !print_temp_registration_is_live(registration.expires_at, std::time::Instant::now())
+  }) {
+    map.remove(webview_id);
+  }
+}
+
+/// Backstop sweep armed by [`arm_print_temp_expiry`] for a successful
+/// `handle.print`: runs at the [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] deadline
+/// whether or not a terminal print-state event arrived — a terminal event
+/// only deletes the file sooner while the registration is still present, and
+/// once [`expire_print_temp`] has dropped the entry a late terminal event
+/// finds nothing, so the file stays until this sweep. Drops the registry entry
+/// if it still belongs to `path`, then runs the guarded sweep (which skips
+/// the path if a newer print registered it in the meantime).
+fn backstop_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map
+    .get(webview_id)
+    .is_some_and(|registration| registration.path == path)
+  {
+    map.remove(webview_id);
+  }
+  drop(map);
+  sweep_print_temp_file(path);
+}
+
+/// Remove the registry entry for `webview_id` when it still points at `path`.
+fn unregister_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map
+    .get(webview_id)
+    .is_some_and(|registration| registration.path == path)
+  {
+    map.remove(webview_id);
+  }
+}
+
+/// Remove and return the registered temp path for `webview_id`, if any.
+fn take_print_temp_for_webview(webview_id: &str) -> Option<String> {
+  print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .remove(webview_id)
+    .map(|registration| registration.path)
+}
+
+/// Delete the temp PDF registered for `webview_id`, if any. Called by the
+/// per-controller print-state callback when the OS print job reaches a
+/// terminal state (`succeed`/`fail`/`cancel`; `block` is not terminal). Goes
+/// through [`sweep_print_temp_file`] so a path that another webview still has
+/// registered to a live print is not deleted.
+fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
+  if let Some(path) = take_print_temp_for_webview(webview_id) {
+    log::debug!(
+      "[wry] print job for webview '{}' reached terminal state '{}'; removing temp file: {}",
+      webview_id,
+      state,
+      path
+    );
+    sweep_print_temp_file(&path);
+  }
+}
+
+/// Whether `path` is still registered to a live in-flight print.
+fn print_temp_is_active(path: &str) -> bool {
+  let now = std::time::Instant::now();
+  print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .values()
+    .any(|registration| {
+      registration.path == path && print_temp_registration_is_live(registration.expires_at, now)
+    })
+}
+
+/// Best-effort delete of a wry-owned print temp file: NotFound is success
+/// (another cleanup got there first or the ArkTS write never happened), any
+/// other removal error is logged at debug level only.
+fn remove_print_temp_file(path: &str) {
+  match std::fs::remove_file(path) {
+    Ok(()) => {
+      log::debug!("[wry] removed print temp file: {}", path);
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => {
+      log::debug!("[wry] failed to remove print temp file '{}': {}", path, e);
+    }
+  }
+}
+
+/// Spawn a detached thread that runs `sweep` after `delay_secs`.
+fn spawn_print_temp_sweep(
+  delay_secs: u64,
+  thread_name: &'static str,
+  sweep: Box<dyn FnOnce() + Send + 'static>,
+) {
+  let spawned = std::thread::Builder::new()
+    .name(thread_name.into())
+    .spawn(move || {
+      std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+      sweep();
     });
   if let Err(e) = spawned {
-    log::warn!("[wry] could not spawn the print temp cleanup sweep: {}", e);
+    log::warn!("[wry] could not spawn {}: {}", thread_name, e);
+  }
+}
+
+/// Delete `path` unless it is still registered to a live in-flight print. A
+/// sweep must never remove a file a live print dialog or spooler is still
+/// reading. The terminal print-state callback takes the registration and
+/// sweeps; the time-based sweeps either target files that never reached a
+/// print dialog ([`schedule_print_temp_cleanup`]) or wait for the long
+/// backstop ([`schedule_print_temp_backstop_cleanup`]).
+fn sweep_print_temp_file(path: &str) {
+  if print_temp_is_active(path) {
+    log::debug!(
+      "[wry] print temp cleanup skipped: '{}' is still registered to an in-flight print",
+      path
+    );
+    return;
+  }
+  remove_print_temp_file(path);
+}
+
+/// Failure-path sweep: the `create-pdf` call failed (including the bridge's
+/// 60s timeout; the ArkTS op is not cancelled by the timeout and still writes
+/// the file afterwards, so without the sweep it stays in the sandbox
+/// forever), or a print was skipped because the webview already had a live
+/// registration (its temp PDF was created but never passed to `print`). No
+/// print dialog was opened for this file and no print-state terminal event
+/// will arrive. The delayed delete waits for a late ArkTS `create-pdf` commit
+/// (see [`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically slow ArkTS write
+/// that settles after the sweep can still recreate the file and leak it; that
+/// residual window is accepted.
+fn schedule_print_temp_cleanup(path: &str) {
+  let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_CLEANUP_DELAY_SECS,
+    "wry-print-temp-cleanup",
+    Box::new(move || sweep_print_temp_file(&path)),
+  );
+}
+
+/// Backstop sweep for a temp file that may still be open in the system print
+/// dialog: a `handle.print` call that failed (possibly by timing out before a
+/// late ArkTS `printPdf` opened the dialog), a webview disposed while its
+/// print registration was still present (its print-state callback is retired,
+/// but the dialog may still be open), or a stale registration replaced by a
+/// newer print. The delete waits [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] and then
+/// runs the guarded sweep.
+fn schedule_print_temp_backstop_cleanup(path: &str) {
+  let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_DIALOG_BACKSTOP_SECS,
+    "wry-print-temp-backstop",
+    Box::new(move || sweep_print_temp_file(&path)),
+  );
+}
+
+/// Disposal backstop: the webview was disposed while a print temp path was
+/// still registered, so its print-state callback is retired and no terminal
+/// event will fire, while the system print dialog may still be open. Drop the
+/// registration and schedule the backstop sweep, which still skips the file
+/// if a newer print claimed the same path.
+fn schedule_print_temp_dispose_cleanup(webview_id: &str) {
+  if let Some(path) = take_print_temp_for_webview(webview_id) {
+    log::debug!(
+      "[wry] webview '{}' disposed with a print temp file still registered; scheduling backstop cleanup: {}",
+      webview_id,
+      path
+    );
+    schedule_print_temp_backstop_cleanup(&path);
   }
 }
 
@@ -1034,28 +1290,56 @@ impl PendingOp {
       PendingOp::Print(path) => {
         if let Err(e) = handle.create_pdf(&path, None).await {
           log::warn!("[wry] pending create_pdf failed: {}", e);
-          // Review #41: the failed create-pdf arm skips `print`, which is the
-          // only path that schedules the ArkTS-side temp-file cleanup — and
-          // the ArkTS create-pdf op keeps running past this failure (bridge
-          // timeouts do not cancel it) and still writes the file. Schedule
-          // the delayed best-effort sweep so the temp file does not stay in
-          // the sandbox forever.
+          // Review #41: the failed create-pdf arm skips `print`, and the
+          // ArkTS create-pdf op keeps running past this failure (bridge
+          // timeouts do not cancel it) and still writes the file. No dialog
+          // opens, so no print-state event will arrive: use the delayed
+          // failure sweep.
           schedule_print_temp_cleanup(&path);
-        } else if let Err(e) = handle.print(&path).await {
-          log::warn!("[wry] pending print failed: {}", e);
-          // Review W29-13: the print call can fail BEFORE the ArkTS
-          // `printPdf` body runs — an inactive bridge context, a disposed
-          // surface, or a transport failure (any failure that surfaces
-          // before the ArkTS body executes; the current ability head's
-          // printPdf does not consult a controller entry, so a controller
-          // race is not one of them) — and that
-          // failure path never reaches printPdf's own `unlinkSync`, so the
-          // temp PDF would leak exactly like the create-pdf arm above. When
-          // printPdf DID run and failed, its cleanup already removed the
-          // file and this sweep is a harmless no-op (NotFound = success);
-          // when a print is still in flight elsewhere the 120s settle
-          // window covers it.
-          schedule_print_temp_cleanup(&path);
+        } else {
+          // Register before `print`: the print call returns as soon as the
+          // dialog opens, and a terminal print-state event (`succeed`/`fail`/
+          // `cancel`) may arrive before this task resumes. The ability's
+          // `printPdf` treats the path as caller-owned and never deletes it,
+          // and refuses a concurrent print for the same webview; if this
+          // webview already has a live registration, skip the call and leave
+          // the existing print untouched, sweeping only the unused new temp
+          // file. A stale registration (past the ability's 120s listener hold)
+          // is replaced by `register_print_temp`.
+          let webview_id = handle.id().to_string();
+          if !register_print_temp(&webview_id, &path) {
+            log::warn!(
+              "[wry] pending print skipped: webview '{}' already has an in-flight print",
+              webview_id
+            );
+            // The new temp path is unique per print, but keep the active-path
+            // guard: never sweep a path that another print still owns.
+            if !print_temp_is_active(&path) {
+              schedule_print_temp_cleanup(&path);
+            }
+          } else if let Err(e) = handle.print(&path).await {
+            log::warn!("[wry] pending print failed: {}", e);
+            // Review W29-13: the print call can fail BEFORE the ArkTS
+            // `printPdf` body runs — an inactive bridge context, a disposed
+            // surface, or a transport failure. No dialog opens, so drop the
+            // registration. A bridge timeout can also fire before a late
+            // ArkTS `printPdf` opens the dialog, so the file is deleted only
+            // by the long backstop sweep instead of the failure sweep.
+            unregister_print_temp(&webview_id, &path);
+            schedule_print_temp_backstop_cleanup(&path);
+          } else {
+            // On success the dialog is open and the print-state callback
+            // removes the temp file on a terminal state
+            // (`succeed`/`fail`/`cancel`). The ability drops its PrintTask
+            // listeners after a fixed 120s hold without emitting an event (and
+            // reports success without listeners when PrintTask has no `.on`),
+            // but does not close the dialog; such a registration ages out
+            // after `PRINT_TEMP_REGISTRATION_HOLD_SECS` (a later print for the
+            // same webview is no longer blocked), and the temp file is only
+            // deleted by the long backstop sweep armed here. Disposal still
+            // takes the registration and schedules the backstop cleanup.
+            arm_print_temp_expiry(&webview_id, &path);
+          }
         }
       }
       PendingOp::Eval(js, callback) => {
@@ -1620,6 +1904,15 @@ fn apply_creation_plan_to_request(
   request
 }
 
+/// Logs and returns the explicit error for a `WebView` operation the OHOS
+/// platform cannot perform (`delete_cookie`, `focus_parent`). Kept as a free
+/// function so the device UTs can exercise the exact error shape without
+/// constructing an `InnerWebView` (which has no NAPI-free constructor).
+fn unsupported_webview_error(msg: &'static str) -> Result<()> {
+  log::warn!("[wry] {}", msg);
+  Err(Error::OpenHarmonyWebviewError(msg.to_owned()))
+}
+
 impl InnerWebView {
   pub(crate) fn new_as_child(
     window: &impl raw_window_handle::HasWindowHandle,
@@ -1881,6 +2174,17 @@ impl InnerWebView {
       url_cache_end.lock().unwrap().clone_from(&event.url);
       if let Some(handler) = &on_page_load_end {
         (handler.0)(PageLoadEvent::Finished, event.url);
+      }
+    });
+
+    // Print-job terminal states: delete the temp PDF owned by the in-flight
+    // print of this controller once the OS print job reaches a terminal state.
+    // `block` is not a terminal state. The registration happens in
+    // `PendingOp::Print` before `handle.print` returns.
+    let print_webview_id = id.clone();
+    callbacks_builder = callbacks_builder.on_print_state(move |event| {
+      if matches!(event.state.as_str(), "succeed" | "fail" | "cancel") {
+        cleanup_print_temp_for_webview(&print_webview_id, &event.state);
       }
     });
 
@@ -2522,11 +2826,7 @@ impl InnerWebView {
         "Page not fully loaded. Call print after onPageEnd.".into(),
       ));
     }
-    let seq = PRINT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_path = std::env::temp_dir().join(crate::ohos_pure::print_temp_file_name(
-      std::process::id(),
-      seq,
-    ));
+    let temp_path = print_temp_path(&self.id);
     let path_str = temp_path.to_string_lossy().to_string();
     self.dispatch_or_queue(PendingOp::Print(path_str))?;
     Ok(())
@@ -2835,8 +3135,10 @@ impl InnerWebView {
   }
 
   pub fn delete_cookie(&self, _cookie: &Cookie<'_>) -> Result<()> {
-    log::warn!("[wry] delete_cookie is a no-op on OHOS: platform lacks single-cookie deletion");
-    Ok(())
+    // The OHOS CookieManager exposes no single-cookie deletion API, so report
+    // the unsupported operation explicitly instead of silently returning Ok
+    // (design D2, #17).
+    unsupported_webview_error(crate::ohos_pure::delete_cookie_unsupported_message())
   }
 
   pub fn cookies_for_url(&self, url: &str) -> Result<Vec<Cookie<'static>>> {
@@ -3085,13 +3387,10 @@ impl InnerWebView {
     // gtk `window.focus`), so a caller invoking this to take the keyboard
     // back was instead handing focus TO the webview. The OHOS bridge has no
     // reverse op -- the only focus action is `requestFocus` on the webview
-    // controller; there is no blur and no parent-window focus -- so the only
-    // correct implementation is a documented no-op (same shape as Android's
-    // unimplemented `focus_parent` and this backend's `delete_cookie`):
-    // doing nothing leaves focus where it is instead of inverting the
-    // caller's intent.
-    log::warn!("[wry] focus_parent is a no-op on OHOS: the bridge exposes no blur/parent-focus op");
-    Ok(())
+    // controller; there is no blur and no parent-window focus -- so report
+    // the unsupported operation explicitly and dispatch nothing (design D2,
+    // #17).
+    unsupported_webview_error(crate::ohos_pure::focus_parent_unsupported_message())
   }
 
   /// Removes this webview's ArkTS `Web` component. Unified for main AND child
@@ -3149,6 +3448,10 @@ impl InnerWebView {
           e
         );
       }
+      // The print-state callback is retired with the controller, so a print
+      // temp file still registered for this webview would otherwise never be
+      // cleaned up.
+      schedule_print_temp_dispose_cleanup(&self.id);
     }
   }
 
@@ -5932,5 +6235,262 @@ mod tests {
         .any(|l| l.starts_with("header:transfer-encoding")),
       "transfer-encoding must be dropped: {lines:?}"
     );
+  }
+
+  // Review W31-3: print temp-file cleanup respects active print registrations.
+
+  #[test]
+  fn ut_print_temp_sweep_skips_active_registration_and_terminal_cleanup_removes() {
+    let path = std::env::temp_dir().join(format!("wry_print_ut_sweep_{}.pdf", std::process::id()));
+    let path_string = path.to_string_lossy().to_string();
+    let webview_id = format!("ut-print-sweep-{}", std::process::id());
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path_string));
+    assert!(print_temp_is_active(&path_string));
+
+    // A sweep must not delete a path still registered to an in-flight print.
+    sweep_print_temp_file(&path_string);
+    assert!(path.exists());
+
+    // The terminal print-state callback unregisters and removes the file.
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!print_temp_is_active(&path_string));
+    assert!(!path.exists());
+
+    // Once unregistered, the failure sweep removes the file.
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    sweep_print_temp_file(&path_string);
+    assert!(!path.exists());
+  }
+
+  #[test]
+  fn ut_print_temp_dispose_takes_registration_once() {
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_dispose_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+    let webview_id = format!("ut-print-dispose-{}", std::process::id());
+
+    assert!(register_print_temp(&webview_id, &path));
+    assert_eq!(
+      take_print_temp_for_webview(&webview_id).as_deref(),
+      Some(path.as_str())
+    );
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  #[test]
+  fn ut_print_temp_register_refuses_concurrent_print_for_same_webview() {
+    let webview_id = format!("ut-print-concurrent-{}", std::process::id());
+    let first = format!("{}-first.pdf", webview_id);
+    let second = format!("{}-second.pdf", webview_id);
+
+    assert!(register_print_temp(&webview_id, &first));
+    assert!(!register_print_temp(&webview_id, &second));
+    assert!(print_temp_is_active(&first));
+    assert!(!print_temp_is_active(&second));
+
+    // The refused print's registration attempt must not have disturbed the
+    // in-flight one; terminal cleanup still finds and removes it.
+    cleanup_print_temp_for_webview(&webview_id, "cancel");
+    assert!(!print_temp_is_active(&first));
+  }
+
+  #[test]
+  fn ut_print_temp_registration_ages_out_after_ability_hold() {
+    let now = std::time::Instant::now();
+    let expires_at = now + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS);
+    assert!(print_temp_registration_is_live(
+      expires_at,
+      expires_at - std::time::Duration::from_secs(1)
+    ));
+    assert!(!print_temp_registration_is_live(expires_at, expires_at));
+
+    let webview_id = format!("ut-print-expire-{}", std::process::id());
+    let first = format!("{}-first.pdf", webview_id);
+    let second = format!("{}-second.pdf", webview_id);
+    assert!(register_print_temp(&webview_id, &first));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        // `Instant::now()` is monotonic non-decreasing, so a deadline of
+        // "now" is already reached for any later liveness check.
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    // A stale registration neither shields its file nor blocks a new print.
+    assert!(!print_temp_is_active(&first));
+    assert!(register_print_temp(&webview_id, &second));
+    assert!(print_temp_is_active(&second));
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!print_temp_is_active(&second));
+  }
+
+  #[test]
+  fn ut_print_temp_expiry_keeps_file_until_backstop() {
+    let webview_id = format!("ut-print-expiry-{}", std::process::id());
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_expiry_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path));
+    // A sweep or expiry firing before the hold elapses leaves the live
+    // print's file and registration alone.
+    sweep_print_temp_file(&path);
+    expire_print_temp(&webview_id, &path);
+    assert!(std::path::Path::new(&path).exists());
+    assert_eq!(
+      take_print_temp_for_webview(&webview_id).as_deref(),
+      Some(path.as_str())
+    );
+    assert!(register_print_temp(&webview_id, &path));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    // Past the ability's hold the expiry sweep drops the registration (a
+    // later print is no longer blocked) but keeps the file: the ability only
+    // drops its listeners and does not close a still-open print dialog.
+    expire_print_temp(&webview_id, &path);
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+    assert!(std::path::Path::new(&path).exists());
+    assert!(register_print_temp(&webview_id, &path));
+    // The long backstop sweep drops the registration and deletes the file.
+    backstop_print_temp(&webview_id, &path);
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  #[test]
+  fn ut_print_temp_cleanup_respects_other_webview_registration() {
+    let suffix = std::process::id();
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_shared_{}.pdf", suffix))
+      .to_string_lossy()
+      .to_string();
+    let first = format!("ut-print-shared-a-{}", suffix);
+    let second = format!("ut-print-shared-b-{}", suffix);
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&first, &path));
+    assert!(register_print_temp(&second, &path));
+
+    // The first webview's terminal event must not delete a path the second
+    // webview still has registered to a live print.
+    cleanup_print_temp_for_webview(&first, "succeed");
+    assert_eq!(take_print_temp_for_webview(&first), None);
+    assert!(print_temp_is_active(&path));
+    assert!(std::path::Path::new(&path).exists());
+
+    // Once the last live registration is gone the terminal cleanup deletes it.
+    assert!(register_print_temp(&first, &path));
+    cleanup_print_temp_for_webview(&second, "cancel");
+    assert!(std::path::Path::new(&path).exists());
+    cleanup_print_temp_for_webview(&first, "succeed");
+    assert!(!print_temp_is_active(&path));
+    assert!(!std::path::Path::new(&path).exists());
+  }
+
+  #[test]
+  fn ut_print_temp_path_unique_per_print() {
+    let first = print_temp_path("ut-webview");
+    let second = print_temp_path("ut-webview");
+    assert_ne!(first, second);
+    let name = first
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default();
+    assert!(
+      name.starts_with("wry_print_"),
+      "unexpected temp name: {}",
+      name
+    );
+    assert!(
+      name.contains("ut-webview"),
+      "webview id missing from temp name: {}",
+      name
+    );
+
+    let sanitized = print_temp_path("label/with:chars");
+    let sanitized_name = sanitized
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default();
+    assert!(
+      sanitized_name.contains("label_with_chars"),
+      "unsafe characters not sanitized: {}",
+      sanitized_name
+    );
+    assert!(
+      sanitized.file_name().is_some(),
+      "temp path must keep the file name"
+    );
+  }
+
+  #[test]
+  fn ut_print_temp_arm_expiry_refreshes_deadline_and_ignores_cleaned_print() {
+    let webview_id = format!("ut-print-arm-{}", std::process::id());
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_arm_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        // Simulate a slow `handle.print`: the pre-print deadline is about to
+        // lapse, and arming after success must push it out again.
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    arm_print_temp_expiry(&webview_id, &path);
+    assert!(print_temp_is_active(&path));
+
+    // A terminal event before the armed sweep fires removes both the file and
+    // the registration; arming again must not resurrect an entry.
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!std::path::Path::new(&path).exists());
+    arm_print_temp_expiry(&webview_id, &path);
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  /// Device UT (#17, design D2): `delete_cookie` on OHOS returns an explicit
+  /// `OpenHarmonyWebviewError` carrying the stable unsupported message instead
+  /// of a silent `Ok(())`; nothing is dispatched to the bridge.
+  #[test]
+  fn ut_delete_cookie_returns_webview_error() {
+    let expected = crate::ohos_pure::delete_cookie_unsupported_message();
+    match unsupported_webview_error(expected) {
+      Err(Error::OpenHarmonyWebviewError(msg)) => assert_eq!(msg, expected),
+      other => panic!("delete_cookie must return OpenHarmonyWebviewError, got {other:?}"),
+    }
+  }
+
+  /// Device UT (#17, design D2): `focus_parent` on OHOS returns an explicit
+  /// `OpenHarmonyWebviewError` carrying the stable unsupported message and
+  /// never dispatches `PendingOp::Focus` (focus stays where it is).
+  #[test]
+  fn ut_focus_parent_returns_webview_error() {
+    let expected = crate::ohos_pure::focus_parent_unsupported_message();
+    match unsupported_webview_error(expected) {
+      Err(Error::OpenHarmonyWebviewError(msg)) => assert_eq!(msg, expected),
+      other => panic!("focus_parent must return OpenHarmonyWebviewError, got {other:?}"),
+    }
   }
 }

@@ -68,4 +68,4 @@ pub use window::{
 pub(crate) use event_loop::PlatformSpecificEventLoopAttributes;
 pub(crate) use window::{Window, WindowId};
 
-pub(crate) use crate::icon::NoIcon as PlatformIcon;
+pub(crate) use crate::icon::RgbaIcon as PlatformIcon;
