@@ -569,7 +569,8 @@ impl WindowBuilder {
   /// ## Platform-specific
   ///
   /// - **OpenHarmony:** Applied at creation time through the same runtime
-  ///   icon path as [`Window::set_window_icon`]: effective on API 22+ PC/2in1
+  ///   icon path as [`Window::set_window_icon`] for every window kind
+  ///   (including spawned UIAbility windows): effective on API 22+ PC/2in1
   ///   UIAbility windows via `setMissionWindowIcon`; skipped with a warning on
   ///   SubWindow-kind windows, older APIs, non-PC/2in1 device forms, or
   ///   non-square / oversized (> 1024 px) icons.

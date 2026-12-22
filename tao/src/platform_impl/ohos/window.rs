@@ -1475,9 +1475,10 @@ impl Window {
     // replay). Everything funnels through the pending-ops queue, so a window
     // whose creation handshake is pending holds them until the handshake
     // settles. The p3 D8 id-0 creation plan also consumes `focused`,
-    // `focusable`, `visible` and `preferred_theme`; `window_icon` remains
-    // unsupported (warn + ignore). Runtime `set_focusable` stays the
-    // persistent focusability control.
+    // `focusable`, `visible` and `preferred_theme`; creation-time
+    // `window_icon` is handled for every window kind inside
+    // `seed_creation_attrs` through the shared icon plan. Runtime
+    // `set_focusable` stays the persistent focusability control.
     win.seed_creation_attrs(&window_attrs);
 
     Ok(win)
@@ -1660,6 +1661,14 @@ impl Window {
       );
     }
     let plan = creation_attr_plan(attrs, is_ui_ability_window);
+    // #18 (design D3): creation-time window icons go through the same plan as
+    // `set_window_icon` for every window kind (the main UIAbility window,
+    // spawned UIAbility instances and sub-windows): supported windows queue a
+    // `set-window-icon` request, unsupported ones log a warn with the skip
+    // reason instead of silently ignoring the attribute.
+    if attrs.window_icon.is_some() {
+      self.dispatch_window_icon(attrs.window_icon.as_ref().map(icon_pixels));
+    }
     // Local mirror first: set_maximized's guard reads FLAG_MAXIMIZABLE and
     // set_inner_size's gate reads FLAG_RESIZABLE from this cache, so the
     // cache must be in place before the replay half. Decoupled from the
@@ -1761,10 +1770,11 @@ impl Window {
       self.set_maximized(true);
     }
     // p3 D8: apply the creation plan (geometry, background color,
-    // focusable, visibility, preferred theme and the ignored window
-    // icon) for the first UIAbility main window (id 0), whose creation path
-    // does not pass WindowCreateParams. Queued through the deferred-op queue
-    // so the ops replay once the bridge client is ready. The creation-time
+    // focusable, visibility and preferred theme) for the first UIAbility main
+    // window (id 0), whose creation path does not pass WindowCreateParams.
+    // Queued through the deferred-op queue so the ops replay once the bridge
+    // client is ready. Creation-time `window_icon` was already dispatched
+    // above for every window kind. The creation-time
     // `focused` intent is NOT applied here (tao does not forward it; see the
     // focused diagnostic at the end of this function).
     if self.window_id == Some(0) {
@@ -1793,9 +1803,6 @@ impl Window {
         visible: attrs.visible,
         preferred_theme,
       });
-      if attrs.window_icon.is_some() {
-        self.dispatch_window_icon(attrs.window_icon.as_ref().map(icon_pixels));
-      }
       if let Some((width, height)) = creation.inner_size {
         self.spawn_or_queue_deferred("seed_creation_attrs", move |client| async move {
           if let Err(e) = client
@@ -3254,7 +3261,7 @@ impl Window {
     // edge drag natively. This returns Ok (no error).
     // G10: log the success path too so callers can tell "edge-drag enabled"
     // apart from an actual directional resize — the _direction is ignored and
-    // no directional resize is started. Mirrors the drag_window no-op log above.
+    // no directional resize is started. Mirrors the drag_window debug log above.
     if let Some(window_id) = self.window_id {
       let Some(client) = self.bridge_client("drag_resize_window") else {
         return Ok(());
@@ -5208,6 +5215,69 @@ mod p3_device_tests {
     );
     test_unregister_pending_float(TOP_SUB_ID);
     drop_pending_window_ops(TOP_SUB_ID);
+  }
+
+  /// #18: creation-time `window_icon` on a SubWindow-kind window is routed
+  /// through the shared icon plan and skipped (warn, no queued bridge op).
+  #[test]
+  fn ut_seed_creation_window_icon_skips_sub_window() {
+    const SEED_SUB_ID: i64 = i64::MAX - 64;
+    test_unregister_pending_float(SEED_SUB_ID);
+    drop_pending_window_ops(SEED_SUB_ID);
+    test_register_pending_float(SEED_SUB_ID);
+    let window = test_window(SEED_SUB_ID, OHOSWindowKind::SubWindow);
+    let icon = crate::icon::Icon::from_rgba(vec![255; 2 * 2 * 4], 2, 2)
+      .expect("2x2 RGBA icon must be valid");
+    let attrs = window::WindowAttributes {
+      window_icon: Some(icon),
+      ..Default::default()
+    };
+    window.seed_creation_attrs(&attrs);
+    assert_eq!(
+      queued_op_count(SEED_SUB_ID),
+      None,
+      "a creation-time window icon skipped on SubWindow must not queue any bridge op"
+    );
+    test_unregister_pending_float(SEED_SUB_ID);
+    drop_pending_window_ops(SEED_SUB_ID);
+  }
+
+  /// #18: creation-time `window_icon` on a spawned UIAbility-kind window
+  /// (id > 0) is dispatched through the same plan as the id-0 main window:
+  /// when the device supports icons it queues one `set-window-icon` op,
+  /// otherwise it skips without queueing.
+  #[test]
+  fn ut_seed_creation_window_icon_handles_spawned_uiability() {
+    const SEED_UI_ID: i64 = i64::MAX - 65;
+    test_unregister_pending_float(SEED_UI_ID);
+    drop_pending_window_ops(SEED_UI_ID);
+    test_register_pending_float(SEED_UI_ID);
+    let window = test_window(SEED_UI_ID, OHOSWindowKind::UIAbility);
+    let icon = crate::icon::Icon::from_rgba(vec![255; 2 * 2 * 4], 2, 2)
+      .expect("2x2 RGBA icon must be valid");
+    let plan = ohos_pure::window_icon_plan(
+      window.window_id,
+      window.is_ui_ability_window(),
+      openharmony_ability::sdk_api_version(),
+      openharmony_ability::is_desktop_form(),
+      Some(icon_pixels(&icon)),
+    );
+    let expected = match plan {
+      ohos_pure::WindowIconPlan::Request { .. } => Some(1),
+      ohos_pure::WindowIconPlan::Skip(_) => None,
+    };
+    let attrs = window::WindowAttributes {
+      window_icon: Some(icon),
+      ..Default::default()
+    };
+    window.seed_creation_attrs(&attrs);
+    assert_eq!(
+      queued_op_count(SEED_UI_ID),
+      expected,
+      "creation-time window icon on a spawned UIAbility must follow the shared icon plan"
+    );
+    test_unregister_pending_float(SEED_UI_ID);
+    drop_pending_window_ops(SEED_UI_ID);
   }
 }
 
