@@ -123,7 +123,17 @@ export class WindowEventObserver {
       }
       this.host.forEachLifecycle((lifecycle) => {
         if (typeof lifecycle.windowStageEventCallback.onSubWindowClosed === "function") {
-          lifecycle.windowStageEventCallback.onSubWindowClosed(closedWindowId);
+          try {
+            lifecycle.windowStageEventCallback.onSubWindowClosed(closedWindowId);
+          } catch (error) {
+            hilog.warn(
+              DOMAIN,
+              "WindowEventObserver",
+              "onSubWindowClosed callback failed for window %{public}d: %{public}s",
+              closedWindowId,
+              String(error),
+            );
+          }
         }
       });
     };
@@ -216,7 +226,14 @@ export class WindowEventObserver {
         if (!wm.onSystemWindowRecover(win)) return;
         try {
           getMenuBarPort(win, id ?? knownMainId, false)?.onMenubarVisibility(MAIN_WINDOW_ID, true);
-        } catch {}
+        } catch (error) {
+          hilog.warn(
+            DOMAIN,
+            "WindowEventObserver",
+            "onMenubarVisibility failed: %{public}s",
+            String(error),
+          );
+        }
       };
       if (recipients.length === 0) {
         if (options.reason === window.RectChangeReason.RECOVER) notifyRecover();
@@ -402,7 +419,14 @@ export class WindowEventObserver {
     if (windowStage !== undefined) {
       try {
         windowStage.off("windowStageEvent", this.stageEventHandler);
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowEventObserver",
+          "windowStageEvent off failed: %{public}s",
+          String(error),
+        );
+      }
     }
     const mainWin = this.observedMainWindow;
     this.observedMainWindow = undefined;
@@ -412,32 +436,67 @@ export class WindowEventObserver {
     if (this.mainSizeListener !== undefined) {
       try {
         mainWin.off("windowSizeChange", this.mainSizeListener);
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowEventObserver",
+          "windowSizeChange off failed: %{public}s",
+          String(error),
+        );
+      }
       this.mainSizeListener = undefined;
     }
     if (this.mainRectListener !== undefined) {
       try {
         mainWin.off("windowRectChange", this.mainRectListener);
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowEventObserver",
+          "windowRectChange off failed: %{public}s",
+          String(error),
+        );
+      }
       this.mainRectListener = undefined;
       wm.setMainWindowRectSubscribed(mainWin, false);
     }
     if (this.mainAvoidAreaListener !== undefined) {
       try {
         mainWin.off("avoidAreaChange", this.mainAvoidAreaListener);
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowEventObserver",
+          "avoidAreaChange off failed: %{public}s",
+          String(error),
+        );
+      }
       this.mainAvoidAreaListener = undefined;
     }
     if (this.mainKeyboardListener !== undefined) {
       try {
         mainWin.off("keyboardHeightChange", this.mainKeyboardListener);
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowEventObserver",
+          "keyboardHeightChange off failed: %{public}s",
+          String(error),
+        );
+      }
       this.mainKeyboardListener = undefined;
     }
     if (this.mainStatusListener !== undefined) {
       try {
         mainWin.off("windowStatusChange", this.mainStatusListener);
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowEventObserver",
+          "windowStatusChange off failed: %{public}s",
+          String(error),
+        );
+      }
       this.mainStatusListener = undefined;
     }
   }

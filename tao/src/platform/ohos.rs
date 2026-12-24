@@ -67,44 +67,36 @@ pub trait WindowExtOpenHarmony {
   /// bootstrap main window and spawned instances) at the dispatcher layer.
   fn window_kind(&self) -> OHOSWindowKind;
 
-  /// Returns the `BridgeRuntime` for constructing bridge-based facade clients
-  /// (e.g. wry's `WebviewClient::from_bridge`).
-  fn bridge_runtime(&self) -> openharmony_ability::BridgeRuntime;
+  /// Fallible accessor for the `BridgeRuntime`: returns the app's bridge
+  /// runtime or an explicit error when the event loop has not been initialized
+  /// yet. Never panics. The legacy panicking `bridge_runtime` accessor has been
+  /// removed; callers must handle the `Result`.
+  fn try_bridge_runtime(
+    &self,
+  ) -> openharmony_ability::napi_ohos::Result<openharmony_ability::BridgeRuntime>;
 
-  /// Destroys the OS-level window. Only non-id-0 windows have an executable
-  /// path here — SubWindow sub-windows and spawned UIAbility-kind instances
-  /// call the bridge's `destroyWindow`; the ArkTS bridge REJECTS
-  /// `destroy-window` for window id 0 (openharmony-ability
-  /// WindowPlugin.ets), so the main window is system-managed and a
-  /// main-window `close()` can only resolve Err. The embedding runtime's
-  /// main-window close arm never dispatches `inner.close()` at all (its
-  /// main-window gate runs the exit gate instead; the only executable
-  /// `inner.close()` call is the non-main-window branch) — the main window is
-  /// terminated by the system through that exit chain, not by this call.
+  /// Destroys the OS-level window. SubWindow sub-windows and spawned
+  /// UIAbility-kind instances (id > 0) call the bridge's `destroyWindow`; the
+  /// id-0 main window is app-controlled: `close()` routes to `request_close()`
+  /// → `AppControlExt::terminate(&env, 0)` (design D1), and the ArkTS
+  /// `destroy-window` handler rejects id 0. Use the inherent
+  /// `Window::request_close()` for a fallible main-window close.
   ///
   /// Fire-and-forget — the bridge call is spawned on the window's bridge
   /// executor. On a successful resolve the window id is enqueued as a
   /// destruction confirmation and the event loop synthesizes
   /// `Event::WindowEvent::Destroyed`: that confirmation channel serves the
-  /// NON-main windows (sub-windows / spawned UIAbility instances — for the
-  /// main window an Ok resolve is unreachable, so there is no re-emitted
-  /// `Destroyed` on that path). Failure has three legs: a window whose
-  /// `window_id()` is `None` — a DEFENSIVE leg: every `Window::new` branch
-  /// assigns an id before the `Window` exists (bootstrap 0 or the
-  /// `create_os_window` pre-allocation; synchronous failures return `Err`
-  /// and never construct a `Window`), so this arm cannot fire today —
-  /// fails before anything can be keyed; nothing is dispatched and that leg
-  /// is log-only, with no enqueue and no safe sentinel (0 is the main
-  /// window's REAL id); the embedding runtime observes the None id directly
-  /// at its initiate site, which is where its in-flight close guard lives.
-  /// A window whose bridge
-  /// client is unavailable is accounted per attempt on the CALLER's thread,
-  /// same as a failed resolve (which is accounted inside the spawned
-  /// future — or, if the future is discarded before it can run, by its Drop
-  /// guard; see `Window::close` in the platform implementation).
-  /// On a failed resolve tao warns and accounts the id in the destroy-failure
-  /// twin queue (`drain_destroy_failures`, re-export below) so the runtime can
-  /// clear its in-flight close guard; no Event is emitted for a failure.
+  /// NON-main windows (sub-windows / spawned UIAbility instances). Failure has
+  /// three legs: a window whose `window_id()` is `None` (defensive leg:
+  /// nothing is dispatched and no `DESTROY_FAILURES` record is keyed);
+  /// a window whose bridge client is unavailable is accounted per attempt on
+  /// the CALLER's thread; a failed async resolve is accounted inside the
+  /// spawned future (or, if the future is discarded before it can run, by its
+  /// Drop guard; see `Window::close_os_window` in the platform
+  /// implementation). On a failed resolve tao warns and accounts the id in the
+  /// destroy-failure twin queue (`drain_destroy_failures`, re-export below) so
+  /// the runtime can clear its in-flight close guard; no Event is emitted for
+  /// a failure.
   /// Recursion-safe against the confirmation-driven close flow: the loopback
   /// `CloseRequested` the OS raises for the window being destroyed hits the
   /// in-flight close guard the runtime has already set, so it is routed to
@@ -131,11 +123,10 @@ impl WindowExtOpenHarmony for Window {
     self.window.kind()
   }
 
-  fn bridge_runtime(&self) -> openharmony_ability::BridgeRuntime {
-    self
-      .window
-      .bridge_runtime()
-      .expect("BridgeRuntime not available — EventLoop not initialized")
+  fn try_bridge_runtime(
+    &self,
+  ) -> openharmony_ability::napi_ohos::Result<openharmony_ability::BridgeRuntime> {
+    self.window.bridge_runtime()
   }
 
   fn close(&self) {

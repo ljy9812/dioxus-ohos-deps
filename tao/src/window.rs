@@ -1427,6 +1427,36 @@ impl Window {
   }
 }
 
+/// OpenHarmony-specific fallible window operations (design D1).
+#[cfg(target_env = "ohos")]
+impl Window {
+  /// Hides or shows this window, returning an explicit error when the platform
+  /// refuses the operation (main UIAbility window: app-control hide/show; no
+  /// main-thread `Env` → `Err("main-thread Env unavailable")`). Independent
+  /// UIAbility windows (id > 0) return an explicit `Err`; SubWindow windows
+  /// keep the window-plugin minimize/restore path.
+  pub fn set_visible_checked(&self, visible: bool) -> Result<(), String> {
+    self.window.set_visible_checked(visible)
+  }
+
+  /// Closes this window, returning an explicit error when the platform refuses
+  /// the operation. The main UIAbility window terminates the Ability through
+  /// `AppControlExt::terminate`; SubWindow and spawned UIAbility windows keep
+  /// the window-plugin `destroyWindow` path.
+  pub fn request_close(&self) -> Result<(), String> {
+    self.window.request_close()
+  }
+
+  /// Fallible accessor for the `BridgeRuntime`: returns the app's bridge
+  /// runtime or an explicit error instead of panicking when the event loop has
+  /// not been initialized yet.
+  pub fn try_bridge_runtime(
+    &self,
+  ) -> openharmony_ability::napi_ohos::Result<openharmony_ability::BridgeRuntime> {
+    self.window.bridge_runtime()
+  }
+}
+
 /// Cursor functions.
 impl Window {
   /// Modifies the cursor icon of the window.

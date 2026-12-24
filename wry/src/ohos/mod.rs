@@ -8,8 +8,12 @@ use super::WebViewAttributes;
 use crate::{
   custom_protocol_workaround, Error, PageLoadEvent, Rect, RequestAsyncResponder, Result, RGBA,
 };
+use crate::ohos_pure::{
+  bounds_seed, ipc_uri_or_fallback, merge_bounds_into_cache, position_components, print_gate,
+  validate_zoom_level, I32_MIN_SENTINEL, OHOS_MAIN_WINDOW_ID,
+};
 use cookie::Cookie;
-use http::{Request, Response, Uri};
+use http::{Request, Response};
 use openharmony_ability::OpenHarmonyApp;
 use openharmony_ability_plugin_webview::{
   Either, WebviewCallbacksBuilder, WebviewClient, WebviewCreateRequest,
@@ -150,7 +154,7 @@ pub fn set_ohos_app(app: OpenHarmonyApp) {
 
 /// #198 (design D6): the display virtual-pixel ratio (vp) used to convert
 /// window physical coordinates into ArkUI vp units for webview geometry
-/// (`create` child bounds and [`InnerWebView::set_bounds`]). Thin wrapper over
+/// (create bounds and [`InnerWebView::set_bounds`]). Thin wrapper over
 /// the ability binding `openharmony_ability::virtual_pixel_ratio` (which
 /// already falls back to 1.0 on a <=0/absent binding); this second guard keeps
 /// the f32->f64 widening total so geometry conversion never divides by zero or
@@ -218,171 +222,10 @@ pub(crate) fn size_to_logical_vp(value: dpi::Size, vp: f64) -> (f64, f64) {
 }
 
 // --- ability-F6: sentinel-safe bounds cache merge --------------------------------
-
-/// The "component not set by this call" sentinel of the cross-repo OHOS wire
-/// contract (tauri-runtime-wry `OHOS_BOUNDS_UNSET`, issue
-/// Eulogizethesun/tauri#241): `i32::MIN` widened to f64. tauri-runtime-wry
-/// sends it as a LOGICAL whole-axis pair (`ohos_unspecified_position` /
-/// `ohos_unspecified_size`). wry keeps the exact value for its cache merge and
-/// translates it to `None` in `PendingOp::SetBounds`; the ability layer treats
-/// a `None` component as untouched and applies only the set ones.
-const I32_MIN_SENTINEL: f64 = i32::MIN as f64;
-
-/// Raw (x, y) components of a `dpi::Position` with NO logical/physical
-/// conversion; sentinel screening must compare the caller's own units.
-fn position_components(p: dpi::Position) -> (f64, f64) {
-  match p {
-    dpi::Position::Physical(v) => (f64::from(v.x), f64::from(v.y)),
-    dpi::Position::Logical(v) => (v.x, v.y),
-  }
-}
-
-/// Raw (width, height) components of a `dpi::Size` with NO logical/physical
-/// conversion.
-fn size_components(s: dpi::Size) -> (f64, f64) {
-  match s {
-    dpi::Size::Physical(v) => (f64::from(v.width), f64::from(v.height)),
-    dpi::Size::Logical(v) => (v.width, v.height),
-  }
-}
-
-/// ability-F6: the cache write of [`InnerWebView::set_bounds`]. A request
-/// carrying the [`I32_MIN_SENTINEL`] in a component is a partial update for
-/// that component ("this component is not set"); writing it into the public
-/// bounds cache would hand `bounds()` readers -2147483648.0 as a real
-/// position/size.
-///
-/// Gate F5 (PR#26 review round 2): the merge is per COMPONENT, matching the
-/// ability `set_bounds` wire's granularity (sentinel components become `None`
-/// and are left untouched while the set ones apply). Whether a
-/// single-component sentinel can arrive splits by input surface. The internal
-/// producers -
-/// tauri-runtime-wry's own construction sites - never emit a
-/// single-component sentinel: the `SetSize` and `SetPosition` construction
-/// sites send whole-axis sentinel pairs (`SetSize` rides
-/// `ohos_unspecified_position()`, `SetPosition` rides
-/// `ohos_unspecified_size()`, issue Eulogizethesun/tauri#241) while the
-/// auto-resize re-apply leg sends all-real components (every rate times the
-/// new window size, zero sentinels); no internal site hand-mixes a
-/// single-component sentinel. But the public `set_bounds`
-/// surface - a direct-wry consumer, or an application author whose request
-/// passes through tauri core unchanged - can hand-craft a mixed partial such
-/// as `Position::Logical(i32::MIN, 100.0)` today. Such a request is
-/// REACHABLE input, not a hypothetical: per the wire contract (`i32::MIN` =
-/// this component unset) a deliberate hand-crafted mix is a legal request,
-/// so the per-component merge handles reachable input rather than being
-/// purely defensive. Second-hop disclosure (review round 5): that legality
-/// and this merge hold at the wry hop; the same input, relayed through
-/// tauri core, also reaches runtime-wry's `WebviewMessage::SetBounds`
-/// rate-cache write, which does NOT screen sentinels - it writes all four
-/// rates (`x_rate`/`y_rate`/`width_rate`/`height_rate`) unconditionally for
-/// a webview holding a rate cache, whereas the `SetSize` arm writes only
-/// the width/height rates and the `SetPosition` arm only the x/y rates (the
-/// sentinel component is not written). A hand-mixed sentinel therefore puts
-/// `i32::MIN`-derived garbage values into that rate cache (only for a
-/// webview holding a rate cache: on OHOS that is one created with explicit
-/// bounds AND auto_resize armed at create; runtime arming never creates a
-/// holder there because the `SetAutoResize` enable leg is a no-op on OHOS -
-/// only desktop's enable leg re-derives rates from the live bounds), and the
-/// next `TaoWindowEvent::Resized` fires the
-/// auto-resize re-apply leg, which multiplies the garbage rates by the new
-/// window size into a full real `Rect` and re-sends it - applied as usual.
-/// The consequence is bounded and recoverable (any later real `set_bounds`
-/// overwrites the rates), and the trigger requires an application author to
-/// deliberately hand-craft `i32::MIN` components (pathological input); the
-/// wry-side bounds-cache read-back invariant is unaffected. That second-hop
-/// screening gap is a disclosed cross-repo limitation (issue
-/// Eulogizethesun/tauri#241), not a defensive failure of this merge. Future
-/// per-axis protocol growth is a further motive for the same behavior; the
-/// F5 UT exists to pin this formula's correctness for that input class, not
-/// to describe a production defect.
-/// Per-component updates stay within one dpi variant
-/// (a variant switch would mix units without a scale factor); a cross-variant
-/// axis is only replaced when ALL of its components are set, otherwise the
-/// cached axis is kept wholesale (conservative, the pre-F5 whole-axis
-/// behavior).
-///
-/// Review #29 (NaN / ±inf screening): a NON-FINITE component counts as "not
-/// set", exactly like the sentinel. The merge used to judge only
-/// `!= I32_MIN_SENTINEL`, so a NaN / ±inf component (reachable input class:
-/// only a hand-crafted `LogicalPosition` / `LogicalSize` — a `Physical`
-/// variant widens from i32/u32 and can never be non-finite) passed the
-/// sentinel test and was written into the cache verbatim, leaving
-/// `bounds()` readers with a NaN / ±inf component until some later real
-/// `set_bounds` overwrote it. With the gate the component keeps its cached
-/// value instead — the same "unset component" semantics the sentinel path
-/// already documents. Boundary (disclosed): this gate governs the cache
-/// read-back only, unlike the sentinel translation in `PendingOp::SetBounds` —
-/// the dispatched `PendingOp::SetBounds` still carries non-finite components
-/// as `Some(NaN/±inf)` through the raw vp conversion. The ability layer
-/// rejects that deterministically: `WebviewSetBoundsRequest::validate` in the
-/// Rust bridge errors on non-finite x/y and on non-finite or negative
-/// width/height, and the ArkTS `parseSetBoundsPayload` throws on the same
-/// conditions, so such a request never applies (wry only logs the error).
-fn merge_bounds_into_cache(cache: &mut Rect, incoming: Rect) {
-  let (ix, iy) = position_components(incoming.position);
-  // Review #29: `is_finite` screens NaN / ±inf alongside the sentinel —
-  // NaN != sentinel, so the old check alone classified non-finite input as
-  // "set".
-  let x_set = ix != I32_MIN_SENTINEL && ix.is_finite();
-  let y_set = iy != I32_MIN_SENTINEL && iy.is_finite();
-  match (&mut cache.position, incoming.position) {
-    // Same-variant: true per-component merge - the units are comparable.
-    (dpi::Position::Logical(c), dpi::Position::Logical(i)) => {
-      if x_set {
-        c.x = i.x;
-      }
-      if y_set {
-        c.y = i.y;
-      }
-    }
-    // Physical positions are i32 pairs, so the (negative) sentinel CAN ride
-    // here; the screening above governs each component independently.
-    (dpi::Position::Physical(c), dpi::Position::Physical(i)) => {
-      if x_set {
-        c.x = i.x;
-      }
-      if y_set {
-        c.y = i.y;
-      }
-    }
-    // Cross-variant: only a full-axis replace is unit-safe; a cross-variant
-    // mixed partial keeps the cached axis wholesale.
-    (cached, incoming) => {
-      if x_set && y_set {
-        *cached = incoming;
-      }
-    }
-  }
-  let (iw, ih) = size_components(incoming.size);
-  let w_set = iw != I32_MIN_SENTINEL && iw.is_finite();
-  let h_set = ih != I32_MIN_SENTINEL && ih.is_finite();
-  match (&mut cache.size, incoming.size) {
-    (dpi::Size::Logical(c), dpi::Size::Logical(i)) => {
-      if w_set {
-        c.width = i.width;
-      }
-      if h_set {
-        c.height = i.height;
-      }
-    }
-    // A PhysicalSize component is u32 widened to f64 and can never equal the
-    // negative sentinel, so this arm is always a full replace.
-    (dpi::Size::Physical(c), dpi::Size::Physical(i)) => {
-      if w_set {
-        c.width = i.width;
-      }
-      if h_set {
-        c.height = i.height;
-      }
-    }
-    (cached, incoming) => {
-      if w_set && h_set {
-        *cached = incoming;
-      }
-    }
-  }
-}
+// `I32_MIN_SENTINEL`, `position_components`, `size_components` and
+// `merge_bounds_into_cache` live in `crate::ohos_pure` so the host-testable
+// pure module owns the cache-merge formula; they are imported at the top of
+// this file.
 
 /// #189: the disposal idempotence fence shared by `dispose_child` and `Drop`.
 /// Returns `true` exactly once per webview -- the first caller wins and owes
@@ -644,10 +487,9 @@ impl BridgeExecutor {
   ///   dead pump BEFORE writing the cache, so `bounds()` never reports
   ///   set_bounds geometry the render layer never applied
   ///   (the create-time seed write is the disclosed exception - it seeds
-  ///   the cache with the builder bounds before any application exists;
-  ///   see the two MAIN creation rows on `WebView::bounds` whose cache
-  ///   does not reflect applied geometry - the default placeholder row
-  ///   and the requested-but-never-applied row; the second disclosed
+  ///   the cache with the builder bounds before any application exists, and
+  ///   a bounds-less create does not seed the cache at all; see
+  ///   `WebView::bounds` for the creation rows; the second disclosed
   ///   exception: while the creation handshake is pending, a live pump
   ///   takes the queue arm (dispatch_or_queue_op queues the op and
   ///   returns Ok without applying it) yet the cache write still records
@@ -686,6 +528,35 @@ impl BridgeExecutor {
 
 // ─── PendingOp ───────────────────────────────────────────────────────────────────
 
+/// Call-once wrapper around a `create_pdf` completion callback.
+///
+/// `Box<dyn Fn(bool) + Send>` is `Send` but not `Sync`, so `Arc<Box<...>>`
+/// cannot travel inside the `Send` `PendingOp` replay future. Wrapping it in a
+/// `Mutex` restores `Sync`, and `take()` guarantees the callback fires at
+/// most once across the dispatch-failure and async-outcome paths.
+struct PdfCallback {
+  inner: Mutex<Option<Box<dyn Fn(bool) + Send + 'static>>>,
+}
+
+impl PdfCallback {
+  fn new(callback: Box<dyn Fn(bool) + Send + 'static>) -> Self {
+    Self {
+      inner: Mutex::new(Some(callback)),
+    }
+  }
+
+  fn invoke(&self, success: bool) {
+    let callback = self
+      .inner
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .take();
+    if let Some(callback) = callback {
+      callback(success);
+    }
+  }
+}
+
 /// Operations queued before `WebviewClient::create()` completes (delayed attach).
 /// These are replayed in order once the handle is ready.
 enum PendingOp {
@@ -720,7 +591,7 @@ enum PendingOp {
   CreatePdf(
     String,
     Option<WebviewPdfConfig>,
-    Option<Box<dyn Fn(bool) + Send + 'static>>,
+    Option<Arc<PdfCallback>>,
   ),
   Remove,
   /// #195: queued open_devtools -- `setWebDebuggingAccess(true)` issued while
@@ -1347,9 +1218,11 @@ impl PendingOp {
         if let Err(e) = &result {
           log::warn!("[wry] pending evaluate_script failed: {}", e);
         }
-        // #194: the callback is invoked for both outcomes -- an eval failure
-        // settles with the literal "null" instead of leaving the awaiting
-        // promise pending forever.
+        // #194: the callback is invoked for both outcomes through
+        // `eval_callback_payload`: success passes the result text (`None` ->
+        // empty string), while a failure settles with a JSON error object
+        // (`{"error":"..."}`) instead of leaving the awaiting promise pending
+        // forever.
         if let Some(cb) = callback {
           cb(eval_callback_payload(&result));
         }
@@ -1366,7 +1239,7 @@ impl PendingOp {
         }
         let success = result.is_ok();
         if let Some(cb) = callback {
-          cb(success);
+          cb.invoke(success);
         }
       }
       PendingOp::Remove => {
@@ -1444,6 +1317,13 @@ impl PendingOp {
 /// idempotence fence), while the open-state flag is set only on a
 /// success-shaped open path and rolled back on failure, so a failed open
 /// reports `false`.
+///
+/// `DEVTOOLS_ENABLED` is the process-level latch: set by `devtools_open_intent`
+/// (first open request), cleared by `devtools_close_intent` at close, at every
+/// failed open/replay, at a failed queue and at a failed create
+/// (`failed_create_cleanup`). While latched `true`, later `open_devtools`
+/// calls are idempotent no-ops; each consumption logs at debug level so latch
+/// transitions are traceable.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 static DEVTOOLS_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -1459,7 +1339,9 @@ fn devtools_open_intent() -> bool {
 /// dispatch again). The return mirrors [`devtools_open_intent`] for symmetry.
 #[cfg(any(debug_assertions, feature = "devtools"))]
 fn devtools_close_intent() -> bool {
-  DEVTOOLS_ENABLED.swap(false, Ordering::SeqCst)
+  let was_set = DEVTOOLS_ENABLED.swap(false, Ordering::SeqCst);
+  log::debug!("[wry] devtools open intent consumed (was_set={was_set})");
+  was_set
 }
 
 /// W26-4: shared failure handling for the two async enable paths -- the
@@ -1552,8 +1434,9 @@ pub(crate) struct InnerWebView {
   /// retained here and passed to `fetch_cookies_sync(url, incognito, ...)`.
   incognito: bool,
   // #189: the `is_child` field was removed -- disposal is now unified for main
-  // and child webviews ([`InnerWebView::dispose_child`]); child-only behavior
-  // that remains (initial bounds conversion) uses the `new_inner` parameter.
+  // and child webviews ([`InnerWebView::dispose_child`]). Since p3 (design D7)
+  // initial bounds are applied for both main and child webviews, so the
+  // `new_inner` parameter is retained only for signature compatibility.
   disposed: AtomicBool,
   /// Review #21: the create-path https-rewrite inputs captured at build time
   /// (empty unless `use_https` was on AND custom protocols were registered —
@@ -1839,9 +1722,9 @@ fn set_bounds_with_cache(
   // fire-and-forget bridge-dead surface — their Ok makes no cache claim.
   // First disclosed exception: the create-time seed write (Gate F4) seeds the
   // cache with the builder bounds before any render-layer application exists,
-  // so on the two MAIN creation rows documented on `WebView::bounds` the
-  // cache does not reflect applied geometry (the default placeholder row and
-  // the requested-but-never-applied row).
+  // so on the creation rows documented on `WebView::bounds` the cache does
+  // not yet reflect applied geometry until the create handshake completes
+  // (a bounds-less create does not seed the cache at all).
   // The second disclosed exception: while the creation handshake is
   // pending, a live pump takes the queue arm (dispatch_or_queue_op
   // queues the op and returns Ok without applying it) yet the cache
@@ -1935,7 +1818,9 @@ impl InnerWebView {
     _window: &impl raw_window_handle::HasWindowHandle,
     attributes: WebViewAttributes,
     pl_attrs: super::PlatformSpecificWebViewAttributes,
-    is_child: bool,
+    // Both main and child webviews now apply explicit `with_bounds` at
+    // creation, so the create style write is no longer gated on `is_child`.
+    _is_child: bool,
   ) -> Result<Self> {
     let WebViewAttributes {
       id,
@@ -1979,6 +1864,11 @@ impl InnerWebView {
     #[cfg(not(any(debug_assertions, feature = "devtools")))]
     let _ = devtools;
 
+    log::debug!(
+      "[wry] ignored WebView attributes on OHOS: {:?}",
+      crate::ohos_pure::unsupported_attr_names()
+    );
+
     let initial_url = url.clone();
     let initial_headers = headers;
 
@@ -1996,7 +1886,8 @@ impl InnerWebView {
       native_keyboard: pl_attrs.native_keyboard,
     });
 
-    let window_id = pl_attrs.window_id.unwrap_or(0);
+    // OHOS main-window id is 0, aligned with tao's `WindowId(0)`.
+    let window_id = pl_attrs.window_id.unwrap_or(OHOS_MAIN_WINDOW_ID);
     let use_https = pl_attrs.use_https;
     let drag_drop_overlay = pl_attrs.drag_drop_overlay;
     let fullscreen_changed_handler = pl_attrs.fullscreen_changed_handler;
@@ -2120,13 +2011,12 @@ impl InnerWebView {
     //
     // Payload-fidelity notes (ArkTS delivers the assigned path via
     // `event.start(response.tempPath ?? engineSuggestedPath)`):
-    // * a non-UTF-8 assigned path makes `to_str()` yield `None` — the
-    //   assignment is silently dropped and the engine's suggested path is
-    //   used instead;
+    // * the assigned path is converted through `ohos_pure::download_temp_path`:
+    //   an empty path yields `None` (engine fallback applies), a valid UTF-8
+    //   path is returned verbatim, and a non-UTF-8 path is converted lossily
+    //   with a warning instead of being silently dropped;
     // * with no suggested path and nothing assigned, `path` is an empty
-    //   `PathBuf`, so `temp_path` is `Some("")` — and an empty string does
-    //   NOT fall through the JS `??` (it only skips `null`/`undefined`), so
-    //   the engine fallback never applies and the engine gets `""`.
+    //   `PathBuf`, so `temp_path` is `None` and the engine fallback applies.
     if let Some(download_started_handler) = download_started_handler {
       let handler = Arc::new(Mutex::new(SendSyncBox(download_started_handler)));
       callbacks_builder = callbacks_builder.on_download_start(move |req| {
@@ -2137,7 +2027,7 @@ impl InnerWebView {
         };
         WebviewDownloadStartResponse {
           allow,
-          temp_path: path.to_str().map(|s| s.to_string()),
+          temp_path: crate::ohos_pure::download_temp_path(&path),
           // Decided synchronously here, so the download may start immediately.
           defer_start: None,
         }
@@ -2189,6 +2079,13 @@ impl InnerWebView {
     });
 
     // New window handler
+    //
+    // `NewWindowFeatures` is a placeholder on OHOS: the bridge's new-window
+    // event (ArkWeb `onWindowNew`, API 12) carries only targetUrl/isAlert/
+    // isUserTrigger and no feature payload, so size/position degrade to `None`
+    // unless the bridge supplies them, and `NewWindowOpener` is an empty
+    // struct with no webview reference (see `with_new_window_req_handler`
+    // docs).
     if let Some(new_window_req_handler) = new_window_req_handler {
       let handler = Arc::new(SendSyncBox(new_window_req_handler));
       callbacks_builder = callbacks_builder.on_new_window_request(move |req| {
@@ -2216,6 +2113,11 @@ impl InnerWebView {
     }
 
     // Drag-drop handler (4 events)
+    //
+    // OHOS ignores the return value of the drag-drop handler: the
+    // plugin-webview callbacks and the ArkTS `onDragEnter/onDragMove/onDrop/
+    // onDragLeave` handlers are void, so the `bool` block-default-behavior
+    // signal cannot be propagated back (see `with_drag_drop_handler` docs).
     if let Some(drag_drop_handler) = drag_drop_handler {
       let handler = Arc::new(SendSyncBox(drag_drop_handler));
       let h_enter = handler.clone();
@@ -2320,13 +2222,7 @@ impl InnerWebView {
         .add_method("postMessage", move |_wid, args| {
           let message = args.get(0).unwrap_or(&"".to_string()).to_owned();
           let url = url_cache_ipc.lock().unwrap().clone();
-          let uri = if url.is_empty() {
-            Uri::from_static("about:blank")
-          } else {
-            url
-              .parse::<Uri>()
-              .unwrap_or(Uri::from_static("about:blank"))
-          };
+          let uri = ipc_uri_or_fallback(&url);
           let request = Request::builder().uri(uri).body(message).unwrap();
           (handler.0)(request);
         })
@@ -2406,7 +2302,7 @@ impl InnerWebView {
     }
 
     // 5. Build create request
-    let initial_bounds = bounds.unwrap_or_default();
+    let bounds_plan = bounds_seed(bounds);
 
     // ArkWeb's `javaScriptOnDocumentStart` only injects a `ScriptItem` whose
     // `scriptRules` array matches the document origin. An EMPTY array matches
@@ -2552,7 +2448,7 @@ impl InnerWebView {
       create_req.https_intercept_protocol_list =
         Some(shared_for_intercept.keys().cloned().collect::<Vec<_>>());
     }
-    if window_id != 0 {
+    if window_id != OHOS_MAIN_WINDOW_ID {
       create_req.window_id = Some(window_id);
     }
     if let Some(user_agent) = user_agent {
@@ -2565,8 +2461,10 @@ impl InnerWebView {
       create_req.devtools = Some(devtools);
     }
 
-    // For child webviews with bounds, set initial style position/size.
-    if is_child && bounds.is_some() {
+    // Both main and child webviews apply explicit `with_bounds` at creation.
+    // The style write happens exactly when `bounds_seed.style` is `Some` (the
+    // cache is seeded only in that case, see below).
+    if let Some(initial_bounds) = bounds_plan.style {
       // #198: physical -> ArkUI vp via the live display ratio (was a hardcoded
       // 1.0 -- a vp!=1 device now lands geometry in vp units; the
       // absent-binding fallback 1.0 -- host builds / UTs -- is an unchanged
@@ -2719,15 +2617,17 @@ impl InnerWebView {
       });
     }
 
-    // Gate F4 (PR#26 review round 2): the create-time seed routes through
-    // the same sentinel screening as the set_bounds cache write
+    // Create-time bounds cache seed. `bounds_seed(bounds).cache` is `Some(rect)`
+    // only when the create style above was actually written (both main and
+    // child webviews now apply explicit `with_bounds`); a bounds-less webview
+    // does not seed the cache and keeps `Rect::default()`.
+    //
+    // Gate F4 (PR#26 review round 2): the seed routes through the same
+    // sentinel screening as the set_bounds cache write
     // (`merge_bounds_into_cache`), so a `with_bounds` call carrying sentinel
-    // components never seeds the cache with them verbatim. The common paths
-    // are unaffected: the builder default (logical origin + 200x200) has no
-    // sentinel component, so the merge is a wholesale replace of the
-    // `Rect::default()` start value, and a bounds-less webview seeds from
-    // the builder default (logical origin + 200x200). The create-request
-    // style write above does run `initial_bounds` through
+    // components never seeds the cache with them verbatim. A full real rect
+    // merges per component into the `Rect::default()` start value. The
+    // create-request style write above does run `initial_bounds` through
     // `geometry_to_logical_vp` / `size_to_logical_vp` first (like the
     // set_bounds path), so the wire carries the vp-converted request. Unlike
     // `PendingOp::SetBounds`, that style write does not translate sentinel
@@ -2741,16 +2641,14 @@ impl InnerWebView {
     // synchronously in the builder body, NOT as part of the spawned create
     // future, so it has no pump-liveness precondition at all - unlike the
     // create drain, whose liveness check pins an invariant of pump-polled
-    // execution and merely covers an execution-model change. Carve-out: this
-    // seed write is the disclosed exception - it is what leaves the
-    // requested-but-never-applied creation row's cache holding a rect the
-    // render layer never applied (a MAIN webview with explicit `with_bounds`
-    // is seeded with the explicit rect while the create-geometry style write
-    // is gated on `is_child`), matching the creation matrix documented on
-    // `WebView::bounds`; the Gate F3 promise that `bounds()` never reports
-    // unapplied set_bounds geometry covers the set_bounds path only.
-    let mut bounds_cache_seed = Rect::default();
-    merge_bounds_into_cache(&mut bounds_cache_seed, initial_bounds);
+    // execution and merely covers an execution-model change. The seed is
+    // visible to `bounds()` while the create handshake is still pending (the
+    // render layer has not applied it yet), and a failed create performs no
+    // rollback, so that webview's `bounds()` keeps the seeded rect - the
+    // disclosed pending/failed-create window; the Gate F3 promise that
+    // `bounds()` never reports unapplied set_bounds geometry covers the
+    // set_bounds path only.
+    let bounds_cache_seed = bounds_plan.cache.unwrap_or_default();
 
     Ok(Self {
       id,
@@ -2821,10 +2719,10 @@ impl InnerWebView {
   // ─── Public API methods ─────────────────────────────────────────────────────
 
   pub fn print(&self) -> Result<()> {
-    if !self.page_loaded.load(Ordering::SeqCst) {
-      return Err(Error::OpenHarmonyWebviewError(
-        "Page not fully loaded. Call print after onPageEnd.".into(),
-      ));
+    // A not-yet-loaded page is no longer a hard error: warn and dispatch the
+    // print op (the print pipeline can still succeed or fail asynchronously).
+    if print_gate(self.page_loaded.load(Ordering::SeqCst)) == crate::ohos_pure::PrintGate::ProceedWithWarn {
+      log::warn!("[wry] print called before page load completed; dispatching anyway");
     }
     let temp_path = print_temp_path(&self.id);
     let path_str = temp_path.to_string_lossy().to_string();
@@ -3039,18 +2937,16 @@ impl InnerWebView {
     // disclosed, same stale-baseline class as the native-path drift (see
     // `zoom_model`).
     //
-    // Clamping (unchanged from the redesign): a positive finite target is
-    // clamped to ArkWeb's effective result window [1.0, 4.0] (webview2
-    // `SetZoomFactor` parity: clamp instead of reject) and the model only
-    // ever holds clamped values, so the division is well-defined. A
-    // NON-finite factor (NaN / ±inf) and a 0.0 / negative finite factor
-    // are NOT clamped and NOT written to the model: they pass through so
-    // the handle layer rejects NaN / ±inf with its own logged error
-    // (`set_zoom`'s `is_finite` precheck) — 0.0 and negative finite values
-    // are rejected nowhere and reach ArkWeb as target / model (the model
-    // stays unchanged for them, so they are verbatim only while the model
-    // is still the 1.0 seed — e.g. `zoom(2.0)` then `zoom(-3.0)` sends
-    // -1.5; outside the contract). The applied outcome stays
+    // Clamping (p3, design D7): `validate_zoom_level` rejects non-finite
+    // (NaN / ±inf) and non-positive (0.0 / negative) targets with an explicit
+    // Err before anything is dispatched, then clamps positive finite targets
+    // to ArkWeb's effective result window [1.0, 4.0] (webview2
+    // `SetZoomFactor` parity: clamp instead of reject); the model only ever
+    // holds clamped values, so the division is well-defined. The
+    // `clamp_zoom_target` helper keeps its passthrough semantics for its own
+    // device UT (`ut_clamp_zoom_target_passthrough_class_is_not_clamped`);
+    // `validate_zoom_level` has already rejected the passthrough class before
+    // `zoom_transition` runs. The applied outcome stays
     // observable-only, in three distinct tiers (review W29R-2): a refused
     // dispatch (queue full / dead pump / failed create) returns Err to
     // the caller; an ASYNC `set_zoom` failure logs at warn on every
@@ -3066,7 +2962,8 @@ impl InnerWebView {
     // only after a successful dispatch (a refused op never enters the
     // model), and a concurrent caller cannot observe or clobber an
     // intermediate state.
-    zoom_transition(&self.zoom_model, scale_factor, &mut |factor| {
+    let target = validate_zoom_level(scale_factor).map_err(Error::OpenHarmonyWebviewError)?;
+    zoom_transition(&self.zoom_model, target, &mut |factor| {
       self.dispatch_or_queue(PendingOp::Zoom { factor })
     })
   }
@@ -3135,9 +3032,18 @@ impl InnerWebView {
   }
 
   pub fn delete_cookie(&self, _cookie: &Cookie<'_>) -> Result<()> {
-    // The OHOS CookieManager exposes no single-cookie deletion API, so report
-    // the unsupported operation explicitly instead of silently returning Ok
-    // (design D2, #17).
+    // Evaluation (p3, design D11): keep the explicit Err instead of emulating
+    // deletion by overwriting the cookie with an expired value. ArkWeb's
+    // CookieManager exposes no single-cookie delete API; the expiry-overwrite
+    // semantics of `configCookieSync` are unverified on device; and a deletion
+    // must match Domain/Path/Secure/HttpOnly exactly - callers of
+    // `wry::Cookie` may not supply all of them, and HttpOnly cookies cannot be
+    // overwritten reliably. A failed overwrite would silently leave the
+    // original cookie in place (fake success) with no way to observe the
+    // failure, so reporting the unsupported operation explicitly is safer.
+    // Alternatives that remain available: `cookies_for_url` for readback and
+    // `clear_all_browsing_data` for a full clear. Revisit only after
+    // verifying expiry-overwrite on a real device.
     unsupported_webview_error(crate::ohos_pure::delete_cookie_unsupported_message())
   }
 
@@ -3183,7 +3089,9 @@ impl InnerWebView {
         let url = url.to_string();
         let (tx, rx) = mpsc::channel();
         self.runtime.spawn(async move {
-          let _ = tx.send(handle.cookies_with_url(url).await);
+          if tx.send(handle.cookies_with_url(url).await).is_err() {
+            log::warn!("[wry] cookies_for_url: response receiver dropped before send");
+          }
         });
         // Review #26: the fetch Result travels through the channel so the
         // worker arm propagates the bridge error like the Main / Uninitialized
@@ -3255,11 +3163,8 @@ impl InnerWebView {
     config: Option<PdfConfig>,
     callback: Box<dyn Fn(bool) + Send + 'static>,
   ) -> Result<()> {
-    if !self.page_loaded.load(Ordering::SeqCst) {
-      callback(false);
-      return Err(Error::OpenHarmonyWebviewError(
-        "Page not fully loaded. Call createPdf after onPageEnd.".into(),
-      ));
+    if print_gate(self.page_loaded.load(Ordering::SeqCst)) == crate::ohos_pure::PrintGate::ProceedWithWarn {
+      log::warn!("[wry] create_pdf called before page load completed; dispatching anyway");
     }
     // Forward the caller-supplied layout to the bridge; when `None` the ArkTS
     // side applies its fixed A4 defaults.
@@ -3273,12 +3178,23 @@ impl InnerWebView {
       scale: c.scale,
       should_print_background: c.should_print_background,
     });
-    self.dispatch_or_queue(PendingOp::CreatePdf(
+    // `callback(false)` only fires when the dispatch itself fails; the async
+    // create_pdf outcome is reported by the PendingOp execute arm. The
+    // callback is shared through an `Arc<PdfCallback>` so a failed dispatch
+    // can still invoke it after the op (and its copy) is dropped.
+    let callback = Arc::new(PdfCallback::new(callback));
+    let failure_callback = Arc::clone(&callback);
+    match self.dispatch_or_queue(PendingOp::CreatePdf(
       path.to_string(),
       pdf_config,
       Some(callback),
-    ))?;
-    Ok(())
+    )) {
+      Ok(()) => Ok(()),
+      Err(e) => {
+        failure_callback.invoke(false);
+        Err(e)
+      }
+    }
   }
 
   // Pattern C: cached
@@ -3316,35 +3232,30 @@ impl InnerWebView {
   /// The value is therefore the last written bounds, never the live
   /// geometry.
   ///
-  /// For a natural-layout (bounds-less) webview the cache holds the
-  /// `WebViewAttributes::default()` placeholder - logical position (0, 0),
-  /// size 200x200 - NOT the actual on-screen geometry, which follows the
-  /// container. (The `None` arm of the `unwrap_or_default` that seeds this
-  /// cache is unreachable through the public builder API: the attributes
-  /// default starts at `Some(200x200)` and `with_bounds` only ever writes
-  /// `Some`.) Path note: that placeholder is "not real geometry" only for a
-  /// MAIN webview - a child webview created with the same default gets the
-  /// placeholder written as EXPLICIT create geometry (`is_child &&
-  /// bounds.is_some()`), so `bounds()` reads back the requested 200x200 until
-  /// a later write replaces it. Conversely, a MAIN webview created WITH an
-  /// explicit `with_bounds` writes no create geometry at all (the style write
-  /// is gated on `is_child && bounds.is_some()`) while the cache still holds
-  /// the explicit rectangle - the "requested-but-never-applied" case. Callers
-  /// must not use this value to
+  /// A bounds-less webview (created with `bounds: None`) does not write any
+  /// create style and does not seed the cache at creation: the cache keeps
+  /// `Rect::default()`. The public builder starts from
+  /// `WebViewAttributes::default()`, whose bounds default to logical origin +
+  /// 200x200, so the `None` arm is reachable only by explicitly resetting the
+  /// bounds attribute. Path note: since p3 (design D7) BOTH MAIN and child
+  /// webviews apply an explicit bounds rect at creation - the previous
+  /// `is_child && bounds.is_some()` gate left a MAIN `with_bounds` rect
+  /// cache-only. The create style is written whenever a bounds rect is
+  /// present, and the cache is seeded only when that style write actually
+  /// happens ([`bounds_seed`]). Callers must not use this value to
   /// reconstruct or fill in unknown geometry components: tauri-runtime-wry's
   /// i32::MIN sentinels (partial `set_bounds` updates, issue
-  /// Eulogizethesun/tauri#241) never enter the cache - a sentinel component
-  /// keeps its cached value while the set components of the same request
-  /// update theirs ([`merge_bounds_into_cache`]) - so a cached
-  /// component reflects only the last real write through the builder or
-  /// `set_bounds`.
+  /// Eulogizethesun/tauri#241) and non-finite components never enter the
+  /// cache - a screened component keeps its cached value while the set
+  /// components of the same request update theirs
+  /// ([`merge_bounds_into_cache`]) - so a cached component reflects only the
+  /// last real write through the builder or `set_bounds`.
   ///
   /// # Render semantics (openspec ohos-webview-sizing)
   ///
-  /// The ArkTS render layer consumes the full geometry: a child create
-  /// request with explicit bounds renders the webview at the requested size
-  /// (not inflated to the container; the style write is child-only: a MAIN
-  /// create never carries bounds, even with `with_bounds`), and a runtime
+  /// The ArkTS render layer consumes the full geometry: a create request
+  /// (MAIN or child) carrying explicit bounds renders the webview at the
+  /// requested size (not inflated to the container), and a runtime
   /// `set_bounds` applies position AND size for a full request and leaves
   /// components untouched when `PendingOp::SetBounds` translates them from
   /// `i32::MIN` sentinels to `None` on partial requests -- a SetSize-shaped

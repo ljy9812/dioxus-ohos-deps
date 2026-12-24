@@ -52,6 +52,14 @@ pub enum ResizeSource {
     Surface,
 }
 
+/// Lifecycle events emitted by the ability binding.
+///
+/// Consumers: `tao` (`tao/src/platform_impl/ohos/event_loop.rs`) maps these
+/// events onto `tao::event::Event` / window events; `dioxus-desktop` consumes
+/// the resulting runtime events (for example `NewWant` drives the deep-link
+/// `Event::Opened` path via `take_initial_uri` / `take_want_parameters` /
+/// `latest_uri`); the ability crate's own session layer emits them from the
+/// NAPI lifecycle closures in `lifecycle.rs`.
 #[derive(Clone)]
 pub enum Event<'a> {
     /// window stage create event
@@ -192,12 +200,18 @@ pub enum Event<'a> {
     /// ability new want event (deep link / URL scheme)
     /// alias onNewWant
     /// <https://developer.huawei.com/consumer/cn/doc/harmonyos-references-V5/js-apis-app-ability-uiAbility-V5#uiabilityonnewwant>
+    /// Consumer: `tao`'s OHOS event loop turns `NewWant { uri }` into
+    /// `tao::event::Event::Opened { urls }` (dropping empty/invalid URIs);
+    /// `dioxus-desktop` consumes that in `App::tick` as `OhosDeepLink`.
     NewWant {
         uri: String,
     },
 
-    /// ability prepare-to-terminate event (PC/2in1 pre-close interception, API 15+)
-    /// alias UIAbility.onPrepareToTerminateAsync
+    /// Ability prepare-to-terminate event (2in1/tablet Ability pre-termination
+    /// interception when the host declares `ohos.permission.PREPARE_APP_TERMINATE`;
+    /// API 12–14 `UIAbility.onPrepareToTerminate`, API 15+ `onPrepareToTerminateAsync`).
+    /// Note: API 15+ title-bar close-button clicks route through per-window
+    /// `windowWillClose` -> [`Event::WindowCloseRequested`] instead.
     /// <https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-uiability#onpreparetoterminateasync15>
     PrepareToTerminate {
         /// Answer slot on which the synchronous handler records prevention.

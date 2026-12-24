@@ -88,7 +88,14 @@ export class AutostartPlugin extends AsyncPluginBase {
         "settings page is PC/2in1-only; refusing startAbility on %{public}s",
         deviceInfo.deviceType,
       );
-      return false;
+      throw new Error(
+        `Autostart settings require a PC/2in1 device (current ${deviceInfo.deviceType})`,
+      );
+    }
+    if (deviceInfo.sdkApiVersion < 21) {
+      throw new Error(
+        `Autostart settings require API 21 or later (current ${deviceInfo.sdkApiVersion})`,
+      );
     }
     const want: Want = {
       bundleName: "com.huawei.hmos.settings",

@@ -51,6 +51,7 @@ export class NativeWindowAbility extends UIAbility {
   }
 
   protected async restoreApplication(want: Want): Promise<void> {
+    let startError: Error | undefined = undefined;
     try {
       await this.context.startAbility({
         bundleName: this.context.abilityInfo.bundleName,
@@ -63,8 +64,30 @@ export class NativeWindowAbility extends UIAbility {
         parameters: want.parameters,
         entities: want.entities,
       });
-    } finally {
+    } catch (error) {
+      hilog.error(
+        DOMAIN,
+        "NativeWindowAbility",
+        "restoreApplication startAbility failed: %{public}s",
+        String(error),
+      );
+      startError = error as Error;
+    }
+    try {
       await this.context.terminateSelf();
+    } catch (terminateError) {
+      hilog.error(
+        DOMAIN,
+        "NativeWindowAbility",
+        "restoreApplication terminateSelf failed: %{public}s",
+        String(terminateError),
+      );
+      if (startError === undefined) {
+        throw terminateError as Error;
+      }
+    }
+    if (startError !== undefined) {
+      throw startError;
     }
   }
 
@@ -95,6 +118,13 @@ export class NativeWindowAbility extends UIAbility {
   }
 
   async onPrepareToTerminateAsync(): Promise<boolean> {
+    // Closing an independent window is not an app exit: the app-level
+    // lifecycle `onPrepareToTerminate` probes dispatch
+    // `Event::PrepareToTerminate` (which embedders translate into their
+    // exit-requested event), so they are only run by the main
+    // `NativeAbility`. This Ability hands the close to
+    // `requestWindowClose`, whose interceptor converts it into the deferred
+    // per-window `WindowCloseRequested` / `CloseRequested` flow.
     return this.onPrepareToTerminate();
   }
 

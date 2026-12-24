@@ -100,13 +100,20 @@ impl AbilityInitContext {
             .transpose()?;
         let mut resource_manager = None;
         if let Some(raw_manager) = context.get::<Unknown>("resourceManager")? {
-            if let Ok(manager) = NativeResourceManager::from_napi_value(raw_manager) {
-                if let Ok(device) = manager.configuration() {
-                    configuration
-                        .get_or_insert_with(AbilityInitConfiguration::default)
-                        .apply_device_configuration(&device);
+            match NativeResourceManager::from_napi_value(raw_manager) {
+                Ok(manager) => {
+                    if let Ok(device) = manager.configuration() {
+                        configuration
+                            .get_or_insert_with(AbilityInitConfiguration::default)
+                            .apply_device_configuration(&device);
+                    }
+                    resource_manager = Some(Arc::new(Mutex::new(manager)));
                 }
-                resource_manager = Some(Arc::new(Mutex::new(manager)));
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] AbilityInitContext: failed to parse native ResourceManager ({error}); resource_manager stays unavailable"
+                    );
+                }
             }
         }
 

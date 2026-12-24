@@ -411,6 +411,10 @@ export class WindowManager {
     ) {
       this.resetUserInteractionTracking();
     }
+    // Only sub-windows / spawned UIAbility instances (id > 0) emit a window-closed
+    // event. The main window (id 0) is owned by the Ability lifecycle: its close is
+    // reported through Ability onDestroy / app-control terminate rather than through
+    // the window plugin, so it must not synthesize a window-closed notification here.
     if (wid > 0 && hadKind) {
       this.events.emitWindowClosed(wid);
     }
@@ -653,7 +657,14 @@ export class WindowManager {
         }
         try {
           cb(event);
-        } catch {}
+        } catch (error) {
+          hilog.warn(
+            DOMAIN,
+            "WindowManager",
+            "rect change callback failed: %{public}s",
+            String(error),
+          );
+        }
       }
     }
     if (!shouldEmitComponent || !isCurrent()) {
@@ -705,7 +716,14 @@ export class WindowManager {
         }
         try {
           cb(event);
-        } catch {}
+        } catch (error) {
+          hilog.warn(
+            DOMAIN,
+            "WindowManager",
+            "rect change callback failed: %{public}s",
+            String(error),
+          );
+        }
       }
     }
     if (!hasBoundComponent || !isCurrent()) {
@@ -1059,15 +1077,23 @@ export class WindowManager {
     topmost: boolean,
   ): Promise<void> {
     if (deviceInfo.sdkApiVersion < 14) {
+      throw new Error(
+        `setWindowTopmost requires API 14+ (current ${deviceInfo.sdkApiVersion})`,
+      );
+    }
+    try {
+      await win.setWindowTopmost(topmost);
+    } catch (error) {
       hilog.warn(
         DOMAIN,
         "WindowManager",
-        "setWindowTopmost: API14+ required, current %{public}d; no-op",
-        deviceInfo.sdkApiVersion,
+        "setWindowTopmost %{public}d topmost=%{public}s failed: %{public}s",
+        hintWindowId,
+        String(topmost),
+        String(error),
       );
-      return;
+      throw error as Error;
     }
-    await win.setWindowTopmost(topmost);
     hilog.info(
       DOMAIN,
       "WindowManager",
@@ -1090,7 +1116,19 @@ export class WindowManager {
         return;
       }
     }
-    await win.setWindowTitle(title);
+    try {
+      await win.setWindowTitle(title);
+    } catch (error) {
+      hilog.warn(
+        DOMAIN,
+        "WindowManager",
+        "setWindowTitle %{public}d (len=%{public}d) failed: %{public}s",
+        hintWindowId,
+        title.length,
+        String(error),
+      );
+      throw error as Error;
+    }
     hilog.info(
       DOMAIN,
       "WindowManager",
@@ -1113,7 +1151,12 @@ export class WindowManager {
       maxWidth: maxWidth === 0 ? 0x7fffffff : maxWidth,
       maxHeight: maxHeight === 0 ? 0x7fffffff : maxHeight,
     };
-    await win.setWindowLimits(limits);
+    try {
+      await win.setWindowLimits(limits);
+    } catch (error) {
+      hilog.warn(DOMAIN, "WindowManager", "setWindowLimits failed: %{public}s", String(error));
+      throw error as Error;
+    }
   }
 
   restoreWindow(windowId: number, options: WindowRestoreOptions = {}): Promise<void> {
@@ -1239,7 +1282,14 @@ export class WindowManager {
           if (on) {
             menuPort?.onMenuShown(targetId, false);
           }
-        } catch {}
+        } catch (error) {
+          hilog.warn(
+            DOMAIN,
+            "WindowManager",
+            "menubar visibility update failed: %{public}s",
+            String(error),
+          );
+        }
       },
       win,
     );
@@ -1283,7 +1333,11 @@ export class WindowManager {
   }
 
   async setPointerVisible(visible: boolean): Promise<void> {
-    await pointer.setPointerVisible(visible);
+    try {
+      await pointer.setPointerVisible(visible);
+    } catch (error) {
+      throw error as Error;
+    }
   }
 
   getRealWindowId(windowId: number): number {
@@ -1405,7 +1459,14 @@ export class WindowManager {
         if (hostCtx !== undefined && hostCtx !== null) {
           ctx = hostCtx;
         }
-      } catch {}
+      } catch (error) {
+        hilog.warn(
+          DOMAIN,
+          "WindowManager",
+          "getHostContext failed: %{public}s",
+          String(error),
+        );
+      }
       if (ctx === undefined) {
         ctx = this.getAbilityContextForWindow(win);
       }

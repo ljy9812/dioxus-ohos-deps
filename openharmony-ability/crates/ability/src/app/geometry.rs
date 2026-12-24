@@ -691,6 +691,77 @@ mod tests {
     }
 
     #[test]
+    fn per_window_rects_are_isolated_and_missing_defaults_zero() {
+        let mut inner = OpenHarmonyAppInner::new();
+        let main_outer = Rect {
+            left: 0,
+            top: 0,
+            width: 1000,
+            height: 800,
+        };
+        let child_outer = Rect {
+            left: 100,
+            top: 50,
+            width: 500,
+            height: 400,
+        };
+        inner.set_window_rects(
+            0,
+            main_outer,
+            Some(Rect {
+                left: 0,
+                top: 40,
+                width: 1000,
+                height: 760,
+            }),
+        );
+        inner.set_window_rects(
+            1,
+            child_outer,
+            Some(Rect {
+                left: 0,
+                top: 0,
+                width: 500,
+                height: 400,
+            }),
+        );
+
+        assert_eq!(inner.window_rect_for(0), main_outer);
+        assert_eq!(inner.window_rect_for(1), child_outer);
+        assert_eq!(
+            inner.inner_rect_for(0),
+            Rect {
+                left: 0,
+                top: 40,
+                width: 1000,
+                height: 760,
+            }
+        );
+        assert_eq!(inner.inner_rect_for(1), child_outer);
+        assert_eq!(inner.window_rect_for(2), Rect::default());
+        assert_eq!(inner.inner_rect_for(2), Rect::default());
+
+        let moved_child = Rect {
+            left: 10,
+            top: 20,
+            width: 300,
+            height: 200,
+        };
+        inner.set_window_rects(1, moved_child, None);
+        assert_eq!(inner.window_rect_for(1), moved_child);
+        assert_eq!(inner.window_rect_for(0), main_outer);
+        assert_eq!(
+            inner.inner_rect_for(0),
+            Rect {
+                left: 0,
+                top: 40,
+                width: 1000,
+                height: 760,
+            }
+        );
+    }
+
+    #[test]
     fn surface_resize_uses_registered_window_id() {
         assert_eq!(resolve_resize_window_id(0, Some(7)), 7);
         assert_eq!(resolve_resize_window_id(7, None), 7);

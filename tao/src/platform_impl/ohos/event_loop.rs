@@ -366,6 +366,8 @@ fn ohos_mouse_button_to_tao(button: OhosMouseButton) -> Option<event::MouseButto
     OhosMouseButton::RightButton => Some(event::MouseButton::Right),
     OhosMouseButton::MiddleButton => Some(event::MouseButton::Middle),
     OhosMouseButton::BackButton => Some(event::MouseButton::Other(4)),
+    // Back/Forward map to tao's `Other(4)`/`Other(5)` (X1/X2 conventions);
+    // OHOS has no dedicated tao MouseButton variant for them.
     OhosMouseButton::ForwardButton => Some(event::MouseButton::Other(5)),
     OhosMouseButton::NoneButton => None,
   }
@@ -685,6 +687,7 @@ impl<T: 'static> EventLoop<T> {
           app: window_target_app,
           bridge_executor,
           exit: Cell::new(false),
+          exit_code: Cell::new(0),
           terminated: Cell::new(false),
           loop_destroyed_sent: Cell::new(false),
           _marker: PhantomData,
@@ -863,6 +866,11 @@ impl<T: 'static> EventLoop<T> {
             }
           }
 
+          // Physical/logical key mapping: `to_physical`/`to_logical` in
+          // `super::keycodes` use the OHOS keycode table; the reverse table
+          // (`ohos_pure::build_reverse_scancode_table`) picks the smallest
+          // scancode when several aliases map to the same tao KeyCode, and
+          // unmapped scancodes degrade to `KeyCode::Unidentified(Ohos(raw))`.
           let physical_key = to_physical(keycode);
           let logical_key = to_logical(keycode);
 
@@ -1195,6 +1203,25 @@ impl<T: 'static> EventLoop<T> {
         event: event::WindowEvent::CloseRequested,
       }
     );
+    Self::clear_pinch_baseline(window_id);
+    Self::forget_destroyed_focus(event_loop_cell, window_id);
+    call_event_handler!(
+      event_loop_cell,
+      event::Event::WindowEvent {
+        window_id: window::WindowId(WindowId(window_id)),
+        event: event::WindowEvent::Destroyed,
+      }
+    );
+  }
+
+  /// Handle `MainEvent::SubWindowClosed` (emitted by the ability session when
+  /// a sub-window is removed): clear the window's pinch baseline and focus
+  /// snapshot, then dispatch `Destroyed`. No `CloseRequested` is dispatched
+  /// here — close requests already arrive through `WindowCloseRequested`.
+  fn handle_window_closed(
+    event_loop_cell: &Arc<RefCell<Option<Box<dyn FnMut(event::Event<T>) + 'static>>>>,
+    window_id: i64,
+  ) {
     Self::clear_pinch_baseline(window_id);
     Self::forget_destroyed_focus(event_loop_cell, window_id);
     call_event_handler!(
@@ -1585,8 +1612,8 @@ impl<T: 'static> EventLoop<T> {
     uri: &str,
   ) {
     match crate::ohos_pure::newwant_uris(uri) {
-      Some(uri_strings) => {
-        let urls = uri_strings
+      Some(uri_strings) if !uri_strings.is_empty() => {
+        let urls: Vec<_> = uri_strings
           .into_iter()
           .filter_map(|raw| match url::Url::parse(&raw) {
             Ok(url) => Some(url),
@@ -1596,10 +1623,18 @@ impl<T: 'static> EventLoop<T> {
             }
           })
           .collect();
+        if urls.is_empty() {
+          log::warn!(
+            "[tao-ohos] NewWant URI '{uri}' produced no valid URLs; skipping Opened"
+          );
+          return;
+        }
         call_event_handler!(event_loop_cell, event::Event::Opened { urls });
       }
-      None => {
-        log::error!("failed to parse NewWant URI '{uri}'; dropping Opened");
+      _ => {
+        log::warn!(
+          "[tao-ohos] ignoring NewWant with empty or invalid URI '{uri}'; not dispatching Opened"
+        );
       }
     }
   }
@@ -1627,7 +1662,10 @@ impl<T: 'static> EventLoop<T> {
     // closure on the ability's run_loop that captures `'static` clones of the
     // shared cells, so `self` can be dropped when this function returns
     // without leaking the event loop.
-    let _ = self.run_return(event_handler);
+    let code = self.run_return(event_handler);
+    if code != 0 {
+      log::error!("[tao-ohos] event loop did not start (code {code})");
+    }
   }
 
   /// Registers `event_handle` and returns immediately — OHOS is callback
@@ -1636,13 +1674,17 @@ impl<T: 'static> EventLoop<T> {
   /// exit check at the end of the `run_loop` dispatch below). The shared
   /// `EventLoopExtRunReturn` trait is cfg'd out on OHOS, so this is only
   /// reached through `run` — hence the `'static` bound.
+  ///
+  /// Returns `0` when the handler was registered, `1` when initialization
+  /// failed (the process exit code itself is delivered through
+  /// `AppControlExt::terminate(env, code)`).
   pub fn run_return<F>(&mut self, mut event_handle: F) -> i32
   where
     F: 'static + FnMut(event::Event<T>, &event_loop::EventLoopWindowTarget<T>, &mut ControlFlow),
   {
     if let Some(message) = self.init_error.as_ref() {
       log::error!("[tao-ohos] refusing to run event loop: {message}");
-      return 0;
+      return 1;
     }
     let mut control_flow = ControlFlow::default();
     let target = self.window_target.clone();
@@ -1657,11 +1699,12 @@ impl<T: 'static> EventLoop<T> {
       event_handle(e, &*target, &mut control_flow);
       // We need to dispatch it after every event callbacks.
       event_handle(event::Event::MainEventsCleared, &*target, &mut control_flow);
-      // Propagate a handler-set `ControlFlow::Exit` to the platform
-      // exit check at the end of each MainEvent dispatch. Without this
-      // the check is dead code: nothing else ever writes `exit`, so the
+      // Propagate a handler-set `ControlFlow::Exit` / `ExitWithCode(code)` to
+      // the platform exit check at the end of each MainEvent dispatch. Without
+      // this the check is dead code: nothing else ever writes `exit`, so the
       // terminate branch below was unreachable (tao issue #84).
-      if control_flow == ControlFlow::Exit {
+      if let Some(code) = crate::ohos_pure::exit_code_from_control_flow(&control_flow) {
+        target.p.exit_code.set(code);
         target.p.exit.set(true);
       }
     });
@@ -2102,21 +2145,28 @@ impl<T: 'static> EventLoop<T> {
           // with their own id.
           Self::handle_input_event(&event_loop_cell, window_id, &event);
         }
-        // OHOS: intentionally diverges from Android/iOS — always emit Event::Opened
-        // even when urls is empty.
-        //
-        // On Android/iOS, Event::Opened is a pure "open URL" signal and is skipped
-        // when urls is empty. On OHOS, `onNewWant` serves as the "re-launch" signal
-        // (the OS prevents creating a second instance), so we emit Event::Opened on
-        // every re-launch to allow the single-instance plugin to trigger its callback.
-        // The want.parameters from the global Mutex carries system-injected fields
-        // even when no URI is provided.
-        //
-        // Impact on other consumers:
-        // - deep-link plugin: has an OHOS arm — its on_event handler writes the
-        //   app-level current URL here (empty urls are ignored on OHOS), which
-        //   is the warm re-entry refresh path for get_current()
-        // - other consumers: typically just log the urls, no functional side effects
+        MainEvent::SubWindowClosed(window_id) => {
+          // A sub-window was removed on the ArkTS side: clear its per-window
+          // state and dispatch Destroyed without a duplicate CloseRequested.
+          Self::handle_window_closed(&event_loop_cell, window_id);
+        }
+        MainEvent::LowMemory => {
+          // `onMemoryLevel` has no tao Event equivalent; record it explicitly
+          // instead of falling through to the generic `unknown` trace.
+          log::info!("[tao-ohos] LowMemory event received (no tao equivalent; dropped)");
+        }
+        MainEvent::AvoidAreaChange(info) => {
+          log::debug!(
+            "[tao-ohos] AvoidAreaChange event (window_id={}, area_type={:?}) has no tao equivalent; dropped",
+            info.window_id,
+            info.area_type
+          );
+        }
+        // OHOS: a warm-start NewWant without a URI no longer emits
+        // Event::Opened (see `handle_new_want`). The want parameters are still
+        // stored by the ability (`store_want_parameters`) and remain readable
+        // through `take_want_parameters()` / `latest_uri()`, so single-instance
+        // consumers keep working without an empty Opened signal.
         MainEvent::NewWant { uri } => {
           Self::handle_new_want(&event_loop_cell, &uri);
         }
@@ -2139,6 +2189,10 @@ impl<T: 'static> EventLoop<T> {
             call_event_handler!(event_loop_cell, event::Event::UserEvent(event));
           }
         }
+        // Unconsumed variants (deliberately trace-logged):
+        // WindowCreate, Stop, Create, SubWindowSurfaceCreate(i64),
+        // SubWindowSurfaceDestroy(i64), TextInputReadyChanged, KeyboardEvent,
+        // plus any future variants.
         unknown => {
           trace!("Unknown MainEvent {unknown:?} (ignored)");
         }
@@ -2150,16 +2204,14 @@ impl<T: 'static> EventLoop<T> {
           &event_loop_cell,
         );
         // Migrate from OpenHarmonyApp::exit(0) (removed) to
-        // AppControlExt::terminate(env, 0) (MainThreadSync bridge call).
+        // AppControlExt::terminate(env, code) (MainThreadSync bridge call).
         // run_loop callbacks execute on the N-API main thread; the embedding
         // runtime captures the main-thread Env from its NAPI init entry and
         // publishes it via set_ohos_main_thread_env.
-        // The 0 is hardcoded: the OHOS exit path collapses
-        // `ControlFlow::Exit` (= `ExitWithCode(0)`) into a boolean
-        // pending-exit flag, so any exit code requested by the app is
-        // dropped here and the process always exits with 0.
+        // The exit code comes from `ControlFlow::Exit` (= 0) or
+        // `ControlFlow::ExitWithCode(code)` captured by the event closure.
         if let Some(env) = super::ohos_main_thread_env() {
-          if let Err(e) = app.terminate(&env, 0) {
+          if let Err(e) = app.terminate(&env, window_target.p.exit_code.get()) {
             // Keep the env and retry on the next MainEvent instead of
             // turning a transient terminate error into a permanent one
             // (p.exit stays set).
@@ -2172,7 +2224,7 @@ impl<T: 'static> EventLoop<T> {
           // The env is published once from the NAPI init entry; once missing
           // nothing in run_loop can supply it, so treat as terminal.
           window_target.p.terminated.set(true);
-          log::warn!(
+          log::error!(
             "[tao-ohos] terminate failed: main thread Env not available (set_ohos_main_thread_env must be called from the NAPI init entry)"
           );
         }
@@ -2219,6 +2271,10 @@ pub struct EventLoopWindowTarget<T: 'static> {
   pub(crate) app: OpenHarmonyApp,
   pub(crate) bridge_executor: BridgeExecutor,
   exit: Cell<bool>,
+  /// Exit code captured from `ControlFlow::Exit` (0) or
+  /// `ControlFlow::ExitWithCode(code)` and passed to
+  /// `AppControlExt::terminate(env, code)`.
+  exit_code: Cell<i32>,
   /// Set once termination has been delivered (successfully terminated, or
   /// terminally unavailable main-thread Env) so later MainEvents do not
   /// re-dispatch LoopDestroyed or repeat the warning while p.exit stays set.
@@ -4684,7 +4740,7 @@ mod tests {
   }
 
   #[test]
-  fn ut_missing_app_run_returns_zero() {
+  fn ut_missing_app_run_returns_one() {
     let mut event_loop = EventLoop::<()>::new(&PlatformSpecificEventLoopAttributes::default());
     // Force the missing-app error path even when the test process already has
     // an ability app installed.
@@ -4694,7 +4750,7 @@ mod tests {
     let code = event_loop.run_return(move |_, _, _| {
       called_clone.store(true, Ordering::SeqCst);
     });
-    assert_eq!(code, 0);
+    assert_eq!(code, 1);
     assert!(!called.load(Ordering::SeqCst));
   }
 
@@ -4704,6 +4760,10 @@ mod tests {
       EventLoop::<()>::handle_new_want(cell, "::bad");
     });
     assert!(events.is_empty(), "{events:?}");
+    let empty = collect(|cell| {
+      EventLoop::<()>::handle_new_want(cell, "");
+    });
+    assert!(empty.is_empty(), "{empty:?}");
     let valid = collect(|cell| {
       EventLoop::<()>::handle_new_want(cell, "https://a.example/");
     });

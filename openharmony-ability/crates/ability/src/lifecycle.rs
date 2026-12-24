@@ -57,8 +57,10 @@ pub struct WindowStageEventCallback<'a> {
     pub on_read_continue_snapshot: Function<'a, (), String>,
     pub on_new_want: Function<'a, Object<'a>, ()>,
     pub on_ability_create_with_want: Function<'a, Object<'a>, ()>,
-    /// PC/2in1 pre-close probe (`UIAbility.onPrepareToTerminateAsync`). Returns
-    /// `true` to cancel termination, `false` to allow it.
+    /// 2in1/tablet Ability pre-termination probe (`UIAbility.onPrepareToTerminate`
+    /// / `onPrepareToTerminateAsync`, requiring host
+    /// `ohos.permission.PREPARE_APP_TERMINATE`). Returns `true` to cancel
+    /// termination, `false` to allow it.
     pub on_prepare_to_terminate: Function<'a, (), bool>,
 }
 
@@ -107,6 +109,20 @@ fn is_empty_avoid_area(area_type: AvoidAreaType, area: &AvoidArea) -> bool {
             && is_empty_rect(area.bottom_rect))
 }
 
+/// Dispatches a plugin lifecycle event and logs a warning when dispatch fails.
+///
+/// Replaces the previous `let _ = app.dispatch_plugin_lifecycle(...)` call
+/// sites, which silently discarded plugin dispatch errors.
+pub(crate) fn dispatch_plugin_lifecycle_logged(
+    app: &OpenHarmonyApp,
+    event: PluginLifecycleEvent,
+    site: &str,
+) {
+    if let Err(error) = app.dispatch_plugin_lifecycle(event) {
+        crate::warn!("[ability] plugin lifecycle dispatch failed at {site}: {error}");
+    }
+}
+
 /// Creates the per-session lifecycle callback object returned to ArkTS.
 pub fn create_lifecycle_handle<'a>(
     env: &'a Env,
@@ -140,8 +156,11 @@ pub fn create_lifecycle_handle<'a>(
     let on_memory_level: Function<'_, i32, ()> =
         env.create_function_from_closure("memory_level", move |ctx| {
             let level = ctx.first_arg::<i32>()?;
-            let _ = on_memory_level_app
-                .dispatch_plugin_lifecycle(PluginLifecycleEvent::MemoryLevel { level });
+            dispatch_plugin_lifecycle_logged(
+                &on_memory_level_app,
+                PluginLifecycleEvent::MemoryLevel { level },
+                "on_memory_level",
+            );
             if MemoryLevel::from(level).is_low_or_critical() {
                 on_memory_level_app.emit_event(Event::LowMemory);
             }
@@ -165,8 +184,11 @@ pub fn create_lifecycle_handle<'a>(
                 (next, changed)
             };
             if changed {
-                let _ = configuration_updated_app
-                    .dispatch_plugin_lifecycle(PluginLifecycleEvent::ConfigurationUpdated);
+                dispatch_plugin_lifecycle_logged(
+                    &configuration_updated_app,
+                    PluginLifecycleEvent::ConfigurationUpdated,
+                    "on_configuration_updated",
+                );
                 configuration_updated_app.emit_event(Event::ConfigChanged(configuration));
             }
             Ok(())
@@ -183,8 +205,11 @@ pub fn create_lifecycle_handle<'a>(
                     return Ok(());
                 }
             };
-            let _ = window_stage_event_app
-                .dispatch_plugin_lifecycle(PluginLifecycleEvent::WindowStageEvent { event_type });
+            dispatch_plugin_lifecycle_logged(
+                &window_stage_event_app,
+                PluginLifecycleEvent::WindowStageEvent { event_type },
+                "on_window_stage_event",
+            );
             match state_event {
                 StageEventType::Shown => window_stage_event_app.emit_event(Event::Start),
                 StageEventType::Active => {
@@ -221,11 +246,24 @@ pub fn create_lifecycle_handle<'a>(
             let options = ctx.first_arg::<Object>()?;
             let reason = options.get_named_property::<i32>("reason")?;
             let rect = parse_rect(options.get_named_property::<Object>("rect")?)?;
-            let window_id = options.get_named_property::<i64>("windowId").unwrap_or(0);
-            let drawable = options
-                .get_named_property::<Object>("drawable")
-                .ok()
-                .and_then(|drawable| parse_rect(drawable).ok());
+            let window_id = options.get_named_property::<i64>("windowId")?;
+            let drawable = match options.get_named_property::<Object>("drawable") {
+                Ok(drawable) => match parse_rect(drawable) {
+                    Ok(rect) => Some(rect),
+                    Err(error) => {
+                        crate::warn!(
+                            "[ability] window_rect_change: failed to parse drawable rect: {error}"
+                        );
+                        None
+                    }
+                },
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] window_rect_change: failed to read drawable rect: {error}"
+                    );
+                    None
+                }
+            };
             window_rect_app.set_window_rects(window_id, rect, drawable);
 
             window_rect_app.emit_event(Event::ContentRectChange(ContentRect {
@@ -262,7 +300,12 @@ pub fn create_lifecycle_handle<'a>(
         };
 
         let changed = {
-            let mut inner = avoid_area_change_app.inner.write().unwrap();
+            let mut inner = avoid_area_change_app.inner.write().unwrap_or_else(|poisoned| {
+                crate::warn!(
+                    "[ability] avoid_area_change: recovering from poisoned app state lock"
+                );
+                poisoned.into_inner()
+            });
             if is_empty_avoid_area(area_type, &avoid_area) {
                 inner.avoid_areas.remove(&(window_id, area_type)).is_some()
             } else {
@@ -290,8 +333,26 @@ pub fn create_lifecycle_handle<'a>(
     let float_registered: Function<'_, FnArgs<(i64, bool, Option<i32>)>, bool> = env
         .create_function_from_closure("float_window_registered", move |ctx| {
             let window_id = ctx.first_arg::<i64>()?;
-            let registered = ctx.get::<Option<bool>>(1).ok().flatten().unwrap_or(false);
-            let native_window_id = ctx.get::<Option<i32>>(2).ok().flatten().unwrap_or(0);
+            let registered = match ctx.get::<Option<bool>>(1) {
+                Ok(Some(value)) => value,
+                Ok(None) => false,
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] float_window_registered: failed to parse registered flag: {error}"
+                    );
+                    false
+                }
+            };
+            let native_window_id = match ctx.get::<Option<i32>>(2) {
+                Ok(Some(value)) => value,
+                Ok(None) => 0,
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] float_window_registered: failed to parse nativeWindowId: {error}"
+                    );
+                    0
+                }
+            };
             #[cfg(feature = "window")]
             float_registered_app
                 .window_creation
@@ -387,8 +448,11 @@ pub fn create_lifecycle_handle<'a>(
             } else {
                 false
             };
-            let _ = on_window_stage_create_app
-                .dispatch_plugin_lifecycle(PluginLifecycleEvent::WindowStageCreated);
+            dispatch_plugin_lifecycle_logged(
+                &on_window_stage_create_app,
+                PluginLifecycleEvent::WindowStageCreated,
+                "on_window_stage_create",
+            );
             on_window_stage_create_app.emit_event(Event::WindowCreate);
             Ok(native_mouse_tracked)
         })?;
@@ -396,7 +460,21 @@ pub fn create_lifecycle_handle<'a>(
     let on_window_stage_destroy_app = app.clone();
     let on_window_stage_destroy =
         env.create_function_from_closure("on_window_stage_destroy", move |ctx| {
-            let window_id = ctx.get::<Option<i64>>(0).ok().flatten().unwrap_or(0);
+            let window_id = match ctx.get::<Option<i64>>(0) {
+                Ok(Some(window_id)) => window_id,
+                Ok(None) => {
+                    crate::warn!(
+                        "[ability] on_window_stage_destroy called without windowId; defaulting to 0"
+                    );
+                    0
+                }
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] on_window_stage_destroy failed to read windowId ({error}); defaulting to 0"
+                    );
+                    0
+                }
+            };
             on_window_stage_destroy_app.dispatch_window_stage_destroyed(window_id);
             Ok(())
         })?;
@@ -404,18 +482,32 @@ pub fn create_lifecycle_handle<'a>(
     let on_ability_create_app = app.clone();
     let on_ability_create: Function<'_, String, ()> =
         env.create_function_from_closure("on_ability_create", move |ctx| {
-            let restored_state = ctx.first_arg::<String>().unwrap_or_default();
+            let restored_state = match ctx.first_arg::<String>() {
+                Ok(state) => state,
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] on_ability_create: failed to read restored state ({error}); using empty string"
+                    );
+                    String::new()
+                }
+            };
             if let Some(bytes) = decode_saved_state(&restored_state) {
                 on_ability_create_app.save(bytes);
             } else {
                 on_ability_create_app.clear_saved_state();
             }
-            let _ = on_ability_create_app
-                .dispatch_plugin_lifecycle(PluginLifecycleEvent::AbilityCreated { restored_state });
+            dispatch_plugin_lifecycle_logged(
+                &on_ability_create_app,
+                PluginLifecycleEvent::AbilityCreated { restored_state },
+                "on_ability_create",
+            );
             on_ability_create_app.emit_event(Event::Create);
             if let Some(configuration) = on_ability_create_app.apply_init_context_configuration() {
-                let _ = on_ability_create_app
-                    .dispatch_plugin_lifecycle(PluginLifecycleEvent::ConfigurationUpdated);
+                dispatch_plugin_lifecycle_logged(
+                    &on_ability_create_app,
+                    PluginLifecycleEvent::ConfigurationUpdated,
+                    "on_ability_create:configuration",
+                );
                 on_ability_create_app.emit_event(Event::ConfigChanged(configuration));
             }
             Ok(())
@@ -425,8 +517,11 @@ pub fn create_lifecycle_handle<'a>(
     let on_ability_destroy =
         env.create_function_from_closure("on_ability_destroy", move |_ctx| {
             on_ability_destroy_app.clear_all_window_mouse_observers();
-            let _ = on_ability_destroy_app
-                .dispatch_plugin_lifecycle(PluginLifecycleEvent::AbilityDestroyed);
+            dispatch_plugin_lifecycle_logged(
+                &on_ability_destroy_app,
+                PluginLifecycleEvent::AbilityDestroyed,
+                "on_ability_destroy",
+            );
             on_ability_destroy_app.emit_event(Event::Destroy);
             Ok(())
         })?;
@@ -484,20 +579,44 @@ pub fn create_lifecycle_handle<'a>(
     let on_new_want_app = app.clone();
     let on_new_want = env.create_function_from_closure("on_new_want", move |ctx| {
         let data = ctx.first_arg::<Object>()?;
-        let uri = data.get_named_property::<String>("uri")?;
-        let is_continuation = data
-            .get_named_property::<bool>("isContinuation")
-            .unwrap_or(false);
-        let continuation_data = data
-            .get::<String>("continuationData")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let parameters = data
-            .get::<Vec<WantParameterEntry>>("parameters")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let uri = match data.get_named_property::<String>("uri") {
+            Ok(uri) => uri,
+            Err(error) => {
+                crate::warn!(
+                    "[ability] on_new_want: missing or invalid uri ({error}); using empty string"
+                );
+                String::new()
+            }
+        };
+        let is_continuation = match data.get_named_property::<bool>("isContinuation") {
+            Ok(value) => value,
+            Err(error) => {
+                crate::warn!(
+                    "[ability] on_new_want: failed to parse isContinuation ({error}); defaulting to false"
+                );
+                false
+            }
+        };
+        let continuation_data = match data.get::<String>("continuationData") {
+            Ok(Some(value)) => value,
+            Ok(None) => String::new(),
+            Err(error) => {
+                crate::warn!(
+                    "[ability] on_new_want: failed to parse continuationData ({error}); using empty string"
+                );
+                String::new()
+            }
+        };
+        let parameters = match data.get::<Vec<WantParameterEntry>>("parameters") {
+            Ok(Some(value)) => value,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                crate::warn!(
+                    "[ability] on_new_want: failed to parse parameters ({error}); ignoring"
+                );
+                Vec::new()
+            }
+        };
         on_new_want_app.store_want_parameters(parameters);
         on_new_want_app.store_continuation(is_continuation, &continuation_data);
         on_new_want_app.emit_event(Event::NewWant { uri });
@@ -508,21 +627,51 @@ pub fn create_lifecycle_handle<'a>(
     let on_ability_create_with_want =
         env.create_function_from_closure("on_ability_create_with_want", move |ctx| {
             let data = ctx.first_arg::<Object>()?;
-            let uri = data.get_named_property::<String>("uri")?;
+            let uri = match data.get_named_property::<String>("uri") {
+                Ok(uri) => uri,
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] on_ability_create_with_want: missing or invalid uri ({error}); using empty string"
+                    );
+                    String::new()
+                }
+            };
             on_ability_create_with_want_app.store_initial_want_uri(&uri);
-            let is_continuation = data
-                .get_named_property::<bool>("isContinuation")
-                .unwrap_or(false);
-            let continuation_data = data
-                .get::<String>("continuationData")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let parameters = data
-                .get::<Vec<WantParameterEntry>>("parameters")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let is_continuation = match data.get_named_property::<bool>("isContinuation") {
+                Ok(value) => value,
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] on_ability_create_with_want: failed to parse isContinuation ({error}); defaulting to false"
+                    );
+                    false
+                }
+            };
+            let continuation_data = match data.get::<String>("continuationData") {
+                Ok(Some(value)) => value,
+                Ok(None) => String::new(),
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] on_ability_create_with_want: failed to parse continuationData ({error}); using empty string"
+                    );
+                    String::new()
+                }
+            };
+            let parameters = match data.get::<Vec<WantParameterEntry>>("parameters") {
+                Ok(Some(value)) => value,
+                Ok(None) => Vec::new(),
+                Err(error) => {
+                    crate::warn!(
+                        "[ability] on_ability_create_with_want: failed to parse parameters ({error}); ignoring"
+                    );
+                    Vec::new()
+                }
+            };
+            // Startup want handling stores the initial payload only and does NOT
+            // emit `Event::NewWant`: this callback runs while the ability is
+            // being created, before the app event loop drains events. The
+            // desktop layer reads the stored startup want through
+            // `take_initial_uri` / `take_want_parameters`; runtime want updates
+            // arrive through `on_new_want`, which emits `Event::NewWant`.
             on_ability_create_with_want_app.store_want_parameters(parameters);
             on_ability_create_with_want_app.store_continuation(is_continuation, &continuation_data);
             Ok(())
@@ -564,4 +713,58 @@ pub fn create_lifecycle_handle<'a>(
             on_key_event: key_event,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    fn production_source(source: &str) -> &str {
+        source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(source)
+    }
+
+    #[test]
+    fn lifecycle_no_let_underscore_dispatch() {
+        let source = production_source(include_str!("lifecycle.rs"));
+        let swallowed = source.lines().zip(source.lines().skip(1)).any(|(line, next)| {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                return false;
+            }
+            code.contains("let _ =")
+                && (code.contains(".dispatch_plugin_lifecycle(")
+                    || next.trim_start().starts_with(".dispatch_plugin_lifecycle("))
+        });
+        assert!(
+            !swallowed,
+            "plugin lifecycle dispatch results must be logged, not discarded with `let _ =`"
+        );
+        assert!(
+            source.contains("fn dispatch_plugin_lifecycle_logged("),
+            "lifecycle.rs must define the logged dispatch helper"
+        );
+        let calls = source.matches("dispatch_plugin_lifecycle_logged(").count();
+        assert!(
+            calls >= 8,
+            "expected helper definition plus 7 call sites, found {calls}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_inner_lock_recovers() {
+        let source = production_source(include_str!("lifecycle.rs"));
+        assert!(
+            !source.contains("inner.write().unwrap()"),
+            "avoid-area state lock must recover from poison instead of panicking"
+        );
+        assert!(
+            source.contains("inner.write().unwrap_or_else"),
+            "avoid-area state lock must use unwrap_or_else poison recovery"
+        );
+        assert!(
+            source.contains("into_inner"),
+            "poison recovery must take the inner guard via into_inner"
+        );
+    }
 }

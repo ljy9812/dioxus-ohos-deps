@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::event::ElementState;
+use crate::event_loop::ControlFlow;
 use crate::keyboard::{KeyCode, NativeKeyCode};
 use crate::window::UserAttentionType;
 
@@ -20,8 +21,8 @@ pub(crate) struct CreationInput {
   pub inner_size: Option<(u32, u32)>,
   /// Requested outer position in physical pixels.
   pub position: Option<(i32, i32)>,
-  /// Background color already formatted as `#RRGGBB`.
-  pub background_color: Option<String>,
+  /// Background color encoded as `0xAARRGGBB` (alpha preserved).
+  pub background_color: Option<u32>,
   /// Whether the window should be focused after creation.
   pub focused: bool,
   /// Whether the window should accept focus.
@@ -41,8 +42,8 @@ pub(crate) struct CreationPlan {
   pub inner_size: Option<(u32, u32)>,
   /// Requested outer position in physical pixels.
   pub position: Option<(i32, i32)>,
-  /// Background color already formatted as `#RRGGBB`.
-  pub background_color: Option<String>,
+  /// Background color encoded as `0xAARRGGBB` (alpha preserved).
+  pub background_color: Option<u32>,
   /// Whether the window should be focused after creation.
   pub focused: bool,
   /// Whether the window should accept focus.
@@ -63,7 +64,7 @@ pub(crate) fn creation_plan(input: &CreationInput) -> CreationPlan {
     bounds,
     inner_size: input.inner_size,
     position: input.position,
-    background_color: input.background_color.clone(),
+    background_color: input.background_color,
     focused: input.focused,
     focusable: input.focusable,
     visible: input.visible,
@@ -163,27 +164,67 @@ pub(crate) fn window_icon_plan(
 pub(crate) const ALWAYS_ON_TOP_NO_WINDOW_ID_REASON: &str = "set_always_on_top: no window id";
 /// Error reason when `set_always_on_top` targets a SubWindow-kind window.
 pub(crate) const ALWAYS_ON_TOP_SUBWINDOW_REASON: &str = "setWindowTopmostForWindow requires a UIAbility window on OHOS (SubWindow-kind windows have no topmost control)";
+/// Warning reason when `set_always_on_top` runs on an API level below 14.
+pub(crate) const ALWAYS_ON_TOP_LOW_API_REASON: &str =
+  "setWindowTopmost requires API 14+ (set_always_on_top skipped)";
+/// Warning reason when `drag_resize_window` runs on an API level below 20.
+pub(crate) const DRAG_RESIZE_LOW_API_REASON: &str = "drag_resize_window requires API 20+ on OHOS";
+
+/// Window kind input for the pure OHOS planning helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanWindowKind {
+  /// UIAbility-kind window (`window_id == Some(0)` is the main window).
+  UiAbility,
+  /// Sub-window created through `windowStage.createSubWindow`.
+  SubWindow,
+}
 
 /// Decision for `set_always_on_top` on OHOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AlwaysOnTopPlan {
-  /// Window id present and UIAbility window: record intent and dispatch.
+pub(crate) enum TopmostPlan {
+  /// Window id present, UIAbility kind and API 14+: record intent and dispatch.
   Dispatch,
   /// Window id missing: skip without dispatching.
   SkipNoWindowId,
   /// SubWindow-kind window: log an error and skip (no intent bit, no dispatch).
   SkipSubWindow,
+  /// API level below 14: log a warning and skip (mirror unchanged).
+  SkipLowApi,
 }
 
 /// Plans the OHOS `set_always_on_top` operation.
-pub(crate) fn always_on_top_plan(
+pub(crate) fn topmost_plan(
+  kind: PlanWindowKind,
+  api_version: u32,
   window_id: Option<i64>,
-  is_ui_ability_window: bool,
-) -> AlwaysOnTopPlan {
-  match (window_id, is_ui_ability_window) {
-    (None, _) => AlwaysOnTopPlan::SkipNoWindowId,
-    (Some(_), true) => AlwaysOnTopPlan::Dispatch,
-    (Some(_), false) => AlwaysOnTopPlan::SkipSubWindow,
+) -> TopmostPlan {
+  if kind == PlanWindowKind::SubWindow {
+    return TopmostPlan::SkipSubWindow;
+  }
+  if api_version < 14 {
+    return TopmostPlan::SkipLowApi;
+  }
+  match window_id {
+    None => TopmostPlan::SkipNoWindowId,
+    Some(_) => TopmostPlan::Dispatch,
+  }
+}
+
+/// Decision for `drag_resize_window` on OHOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DragResizePlan {
+  /// API 20+: dispatch the resize request.
+  Dispatch,
+  /// API level below 20: log a warning and skip.
+  SkipLowApi,
+}
+
+/// Plans the OHOS `drag_resize_window` operation.
+pub(crate) fn drag_resize_plan(api_version: u32) -> DragResizePlan {
+  if api_version < 20 {
+    DragResizePlan::SkipLowApi
+  } else {
+    DragResizePlan::Dispatch
   }
 }
 
@@ -219,6 +260,7 @@ pub(crate) fn window_ops_ready(window_id: i64, creation_ready: bool, bridge_read
 }
 
 /// Decision for an asynchronous window setter.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeferredOutcome {
   /// Client available and window id present: dispatch now.
@@ -231,6 +273,7 @@ pub(crate) enum DeferredOutcome {
 
 /// Decides how an asynchronous setter should dispatch based on client
 /// availability and the presence of a window id.
+#[cfg(test)]
 pub(crate) fn deferred_setter_outcome(has_client: bool, window_id: Option<i64>) -> DeferredOutcome {
   match (has_client, window_id) {
     (_, None) => DeferredOutcome::NotSupported,
@@ -369,7 +412,7 @@ pub(crate) fn ime_mapping(kind: ImeEventKind) -> ImeMapping {
     ImeEventKind::Text => ImeMapping::ReceivedText,
     ImeEventKind::Backspace => ImeMapping::Synthetic(SyntheticKey::Backspace),
     ImeEventKind::Enter => ImeMapping::Synthetic(SyntheticKey::Enter),
-    ImeEventKind::ImeHide => ImeMapping::Synthetic(SyntheticKey::Enter),
+    ImeEventKind::ImeHide => ImeMapping::LogOnly("ime-hide"),
     ImeEventKind::ImeShow => ImeMapping::LogOnly("ime-show"),
     ImeEventKind::DeleteForward => ImeMapping::Synthetic(SyntheticKey::Delete),
     ImeEventKind::MoveCursorUp => ImeMapping::Synthetic(SyntheticKey::ArrowUp),
@@ -442,13 +485,32 @@ pub(crate) fn bridge_init_error(stage: &str, detail: impl std::fmt::Display) -> 
   format!("bridge runtime initialization failed ({stage}): {detail}")
 }
 
-/// Parses a `NewWant` URI: an empty URI still yields `Some(vec![])` so the
-/// warm-start signal is preserved; unparseable URIs yield `None`.
+/// Parses a `NewWant` URI.
+///
+/// Empty or whitespace-only URIs yield `None` (a warm-start signal without a
+/// URI no longer emits `Event::Opened`; `want.parameters` are still stored by
+/// the ability and remain readable via `take_want_parameters()` /
+/// `latest_uri()`). Unparseable URIs yield `None`; valid URIs yield the
+/// normalized URL string.
 pub(crate) fn newwant_uris(uri: &str) -> Option<Vec<String>> {
-  if uri.is_empty() {
-    return Some(Vec::new());
+  let trimmed = uri.trim();
+  if trimmed.is_empty() {
+    return None;
   }
-  url::Url::parse(uri).ok().map(|url| vec![url.to_string()])
+  url::Url::parse(trimmed)
+    .ok()
+    .map(|url| vec![url.to_string()])
+}
+
+/// Maps a tao `ControlFlow` to the exit code passed to
+/// `AppControlExt::terminate`, if the loop should exit. `ControlFlow::Exit` is
+/// the associated constant `ExitWithCode(0)`, so the single `ExitWithCode` arm
+/// covers both.
+pub(crate) fn exit_code_from_control_flow(control_flow: &ControlFlow) -> Option<i32> {
+  match *control_flow {
+    ControlFlow::ExitWithCode(code) => Some(code),
+    ControlFlow::Poll | ControlFlow::Wait | ControlFlow::WaitUntil(_) => None,
+  }
 }
 
 /// Display name fallback when the snapshot has no usable name.
@@ -483,12 +545,31 @@ mod tests {
     let input = CreationInput {
       inner_size: Some((800, 600)),
       position: Some((10, 20)),
-      background_color: Some("#FF0000".to_owned()),
+      background_color: Some(0xFFFF0000),
       ..Default::default()
     };
     let plan = creation_plan(&input);
     assert_eq!(plan.bounds, Some((10, 20, 800, 600)));
-    assert_eq!(plan.background_color.as_deref(), Some("#FF0000"));
+    assert_eq!(plan.background_color, Some(0xFFFF0000));
+  }
+
+  #[test]
+  fn creation_plan_preserves_alpha() {
+    let translucent = CreationInput {
+      background_color: Some(0x80FF0000),
+      ..Default::default()
+    };
+    assert_eq!(
+      creation_plan(&translucent).background_color,
+      Some(0x80FF0000)
+    );
+    let transparent = CreationInput {
+      background_color: Some(0),
+      ..Default::default()
+    };
+    assert_eq!(creation_plan(&transparent).background_color, Some(0));
+    let none = CreationInput::default();
+    assert_eq!(creation_plan(&none).background_color, None);
   }
 
   #[test]
@@ -670,7 +751,7 @@ mod tests {
     );
     assert_eq!(
       ime_mapping(ImeEventKind::ImeHide),
-      ImeMapping::Synthetic(SyntheticKey::Enter)
+      ImeMapping::LogOnly("ime-hide")
     );
     assert_eq!(
       ime_mapping(ImeEventKind::ImeShow),
@@ -765,15 +846,42 @@ mod tests {
   }
 
   #[test]
-  fn newwant_parse_failure_yields_none() {
+  fn newwant_invalid_uri_is_none() {
     assert_eq!(newwant_uris("::bad"), None);
+    assert_eq!(newwant_uris("not a url"), None);
   }
 
   #[test]
-  fn newwant_empty_uri_emits_empty_opened() {
-    assert_eq!(newwant_uris(""), Some(Vec::<String>::new()));
-    let uris = newwant_uris("https://a.example/").expect("valid url");
-    assert_eq!(uris.len(), 1);
+  fn newwant_empty_uri_is_none() {
+    assert_eq!(newwant_uris(""), None);
+    assert_eq!(newwant_uris("   "), None);
+  }
+
+  #[test]
+  fn newwant_normalizes_url() {
+    assert_eq!(
+      newwant_uris("https://a.example"),
+      Some(vec!["https://a.example/".to_owned()])
+    );
+  }
+
+  #[test]
+  fn exit_code_from_control_flow_exit_is_zero() {
+    assert_eq!(exit_code_from_control_flow(&ControlFlow::Exit), Some(0));
+  }
+
+  #[test]
+  fn exit_code_from_control_flow_exit_with_code() {
+    assert_eq!(
+      exit_code_from_control_flow(&ControlFlow::ExitWithCode(7)),
+      Some(7)
+    );
+  }
+
+  #[test]
+  fn exit_code_from_control_flow_wait_poll_none() {
+    assert_eq!(exit_code_from_control_flow(&ControlFlow::Wait), None);
+    assert_eq!(exit_code_from_control_flow(&ControlFlow::Poll), None);
   }
 
   #[test]
@@ -977,33 +1085,255 @@ mod tests {
   }
 
   #[test]
-  fn always_on_top_plan_dispatches_uiability() {
-    assert_eq!(always_on_top_plan(Some(0), true), AlwaysOnTopPlan::Dispatch);
+  fn topmost_plan_dispatches_uiability() {
+    assert_eq!(
+      topmost_plan(PlanWindowKind::UiAbility, 14, Some(0)),
+      TopmostPlan::Dispatch
+    );
   }
 
   #[test]
-  fn always_on_top_plan_skips_sub_window() {
+  fn topmost_plan_skips_sub_window() {
     assert_eq!(
-      always_on_top_plan(Some(3), false),
-      AlwaysOnTopPlan::SkipSubWindow
+      topmost_plan(PlanWindowKind::SubWindow, 14, Some(1)),
+      TopmostPlan::SkipSubWindow
     );
     assert!(ALWAYS_ON_TOP_SUBWINDOW_REASON.contains("setWindowTopmostForWindow"));
     assert!(ALWAYS_ON_TOP_SUBWINDOW_REASON.contains("UIAbility"));
   }
 
   #[test]
-  fn always_on_top_plan_skips_missing_window_id() {
+  fn topmost_plan_skips_low_api() {
     assert_eq!(
-      always_on_top_plan(None, true),
-      AlwaysOnTopPlan::SkipNoWindowId
+      topmost_plan(PlanWindowKind::UiAbility, 13, Some(0)),
+      TopmostPlan::SkipLowApi
     );
+    assert!(ALWAYS_ON_TOP_LOW_API_REASON.contains("API 14"));
+  }
+
+  #[test]
+  fn topmost_plan_skips_missing_window_id() {
     assert_eq!(
-      always_on_top_plan(None, false),
-      AlwaysOnTopPlan::SkipNoWindowId
+      topmost_plan(PlanWindowKind::UiAbility, 14, None),
+      TopmostPlan::SkipNoWindowId
     );
     assert_eq!(
       ALWAYS_ON_TOP_NO_WINDOW_ID_REASON,
       "set_always_on_top: no window id"
     );
+  }
+
+  #[test]
+  fn drag_resize_plan_skips_low_api() {
+    assert_eq!(drag_resize_plan(19), DragResizePlan::SkipLowApi);
+    assert!(DRAG_RESIZE_LOW_API_REASON.contains("API 20"));
+  }
+
+  #[test]
+  fn drag_resize_plan_dispatches_api20() {
+    assert_eq!(drag_resize_plan(20), DragResizePlan::Dispatch);
+    assert_eq!(drag_resize_plan(22), DragResizePlan::Dispatch);
+  }
+
+  /// Returns the production half of an OHOS source file: everything before the
+  /// device-target `#[cfg(test)] mod tests` module. `#[cfg(test)]` also appears
+  /// on individual production items, so the split must anchor on the test
+  /// module header rather than the first `#[cfg(test)]` marker.
+  fn production_source(source: &str) -> &str {
+    source
+      .split("\n#[cfg(test)]\nmod tests {")
+      .next()
+      .unwrap_or(source)
+  }
+
+  #[test]
+  fn event_loop_terminate_uses_stored_exit_code() {
+    let source = production_source(include_str!("platform_impl/ohos/event_loop.rs"));
+    assert!(source.contains("app.terminate(&env, window_target.p.exit_code.get())"));
+    assert!(!source.contains("app.terminate(&env, 0)"));
+  }
+
+  #[test]
+  fn event_loop_run_checks_run_return() {
+    let source = production_source(include_str!("platform_impl/ohos/event_loop.rs"));
+    assert!(!source.contains("let _ = self.run_return(event_handler)"));
+    assert!(source.contains("let code = self.run_return(event_handler);"));
+    assert!(source.contains("if code != 0"));
+  }
+
+  #[test]
+  fn event_loop_handle_new_want_skips_empty() {
+    let source = production_source(include_str!("platform_impl/ohos/event_loop.rs"));
+    let start = source
+      .find("fn handle_new_want")
+      .expect("handle_new_want exists");
+    let body = &source[start..start + 2500.min(source.len() - start)];
+    assert!(body.contains("newwant_uris"));
+    assert!(body.contains("log::warn!"));
+    assert!(body.contains("urls.is_empty()"));
+  }
+
+  #[test]
+  fn main_window_set_visible_uses_app_control() {
+    let source = production_source(include_str!("platform_impl/ohos/window.rs"));
+    let start = source
+      .find("fn set_visible_checked")
+      .expect("set_visible_checked exists");
+    let body = &source[start..start + 4000.min(source.len() - start)];
+    assert!(body.contains("hide_ability"));
+    assert!(body.contains("show_ability"));
+    assert!(body.contains("ohos_main_thread_env"));
+    assert!(body.contains("main-thread Env unavailable"));
+    assert!(body.contains("hide/show is not supported for non-main UIAbility windows"));
+  }
+
+  #[test]
+  fn main_window_request_close_uses_terminate() {
+    let source = production_source(include_str!("platform_impl/ohos/window.rs"));
+    let start = source
+      .find("fn request_close")
+      .expect("request_close exists");
+    let body = &source[start..start + 2500.min(source.len() - start)];
+    assert!(body.contains("terminate(&env, 0)"));
+    assert!(!body.contains("destroy_window(0)"));
+  }
+
+  #[test]
+  fn sub_window_close_keeps_window_plugin() {
+    let source = production_source(include_str!("platform_impl/ohos/window.rs"));
+    let start = source
+      .find("fn request_close")
+      .expect("request_close exists");
+    let body = &source[start..start + 2500.min(source.len() - start)];
+    assert!(body.contains("close_os_window"));
+    let close_start = source
+      .find("fn close_os_window")
+      .expect("close_os_window exists");
+    let close_body = &source[close_start..close_start + 3000.min(source.len() - close_start)];
+    assert!(close_body.contains("destroy_window(window_id)"));
+  }
+
+  #[test]
+  fn independent_ui_ability_hide_returns_err() {
+    let source = production_source(include_str!("platform_impl/ohos/window.rs"));
+    let start = source
+      .find("fn set_visible_checked")
+      .expect("set_visible_checked exists");
+    let body = &source[start..start + 4000.min(source.len() - start)];
+    assert!(body.contains("window_id != 0"));
+    assert!(body.contains("hide/show is not supported for non-main UIAbility windows"));
+  }
+
+  #[test]
+  fn bridge_runtime_has_no_expect() {
+    // The legacy panicking `bridge_runtime` accessor has been removed after the
+    // p4 `webview.rs` caller switched to `try_bridge_runtime`; the only
+    // remaining accessor returns `Result` and must not use `expect`.
+    let source = production_source(include_str!("platform/ohos.rs"));
+    assert!(source.contains("fn try_bridge_runtime"));
+    assert!(!source.contains("fn bridge_runtime("));
+    assert!(!source.contains("#[deprecated"));
+    assert!(!source.contains("expect(\"BridgeRuntime"));
+    let trait_pos = source
+      .find("pub trait WindowExtOpenHarmony")
+      .expect("trait exists");
+    let trait_section = &source[trait_pos..];
+    let method_pos = trait_section
+      .find("fn try_bridge_runtime(")
+      .expect("try_bridge_runtime trait method exists");
+    let signature = &trait_section[method_pos..method_pos + 200.min(trait_section.len() - method_pos)];
+    assert!(signature.contains("Result<openharmony_ability::BridgeRuntime>"));
+    let impl_pos = source
+      .find("impl WindowExtOpenHarmony for Window")
+      .expect("impl exists");
+    let impl_section = &source[impl_pos..];
+    let new_pos = impl_section
+      .find("fn try_bridge_runtime")
+      .expect("try_bridge_runtime impl exists");
+    let new_body = &impl_section[new_pos..new_pos + 400.min(impl_section.len() - new_pos)];
+    assert!(!new_body.contains("expect("));
+    assert!(new_body.contains("self.window.bridge_runtime()"));
+    let window_source = production_source(include_str!("window.rs"));
+    assert!(window_source.contains("pub fn try_bridge_runtime("));
+    assert!(!window_source.contains("pub fn bridge_runtime("));
+  }
+
+  #[test]
+  fn set_title_cache_write_precedes_dispatch_source() {
+    let source = production_source(include_str!("platform_impl/ohos/window.rs"));
+    let start = source
+      .find("fn set_title")
+      .expect("set_title exists");
+    let body = &source[start..start + 1400.min(source.len() - start)];
+    let cache_pos = body
+      .find("ohos_pure::lock_or_recover(&self.title)")
+      .expect("set_title writes the title cache");
+    let dispatch_pos = body
+      .find("spawn_or_queue_deferred(\"set_title\"")
+      .expect("set_title uses the deferred dispatch");
+    assert!(
+      cache_pos < dispatch_pos,
+      "set_title must write the title cache before the deferred dispatch"
+    );
+  }
+
+  #[test]
+  fn bridge_not_ready_setters_deferred() {
+    let source = production_source(include_str!("platform_impl/ohos/window.rs"));
+    let needle = "self.bridge_client(";
+    let mut rest = source;
+    let mut inspected = 0usize;
+    while let Some(pos) = rest.find(needle) {
+      let after_call = &rest[pos + needle.len()..];
+      if let Some(else_pos) = after_call.find("else {") {
+        let head = &after_call[..else_pos];
+        // Same statement: the call's closing paren and `else` follow closely.
+        if head.len() < 120 && head.contains(')') {
+          let block_end = after_call[else_pos..]
+            .find("};")
+            .map(|i| else_pos + i + 2)
+            .unwrap_or(after_call.len());
+          let block = &after_call[else_pos..block_end];
+          inspected += 1;
+          if block.contains("return;") {
+            assert!(
+              block.contains("spawn_or_queue_deferred")
+                || block.contains("enqueue_destroy_failure"),
+              "eager bridge_client fallback must defer or account instead of silently returning: {block}"
+            );
+          }
+        }
+      }
+      rest = &rest[pos + needle.len()..];
+    }
+    assert!(inspected > 0, "expected at least one eager bridge_client call");
+    assert!(source.contains("spawn_or_queue_deferred"));
+    assert!(!source.contains("fn dispatch_setter"));
+  }
+
+  #[test]
+  fn event_loop_sub_window_closed_handled() {
+    let source = production_source(include_str!("platform_impl/ohos/event_loop.rs"));
+    assert!(source.contains("MainEvent::SubWindowClosed(window_id) =>"));
+    assert!(source.contains("handle_window_closed"));
+    let start = source
+      .find("fn handle_window_closed")
+      .expect("handle_window_closed exists");
+    let body = &source[start..start + 2000.min(source.len() - start)];
+    assert!(body.contains("WindowEvent::Destroyed"));
+  }
+
+  #[test]
+  fn event_loop_window_resize_wired() {
+    let source = production_source(include_str!("platform_impl/ohos/event_loop.rs"));
+    assert!(source.contains("MainEvent::WindowResize"));
+    assert!(source.contains("handle_window_resize"));
+  }
+
+  #[test]
+  fn event_loop_save_state_handled() {
+    let source = production_source(include_str!("platform_impl/ohos/event_loop.rs"));
+    assert!(source.contains("MainEvent::SaveState"));
+    assert!(source.contains("handle_save_state"));
   }
 }

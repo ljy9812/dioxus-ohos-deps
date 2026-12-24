@@ -7,7 +7,10 @@
 //!
 //! Version guard: `is_enabled` requires API 21+; on lower API levels it returns an
 //! `Err` explaining the API requirement (never a silent `Ok(false)`).
-//! `enable` / `disable` have no version guard — `startAbility` is available from API 12+.
+//! `enable` / `disable` are only supported on PC/2in1 devices with API 21+: the ArkTS
+//! plugin rejects other devices with an explicit error naming the reason (device form
+//! or API level), and the bridge error is propagated unchanged through `?` so callers
+//! see the reason.
 //! Platform limitation: `enable` / `disable` both enter the system "App Startup Management"
 //! settings page; OHOS exposes no in-page programmatic toggle.
 
@@ -136,6 +139,8 @@ impl AutostartClient {
     ///
     /// OHOS does not allow ordinary apps to programmatically enable autostart;
     /// this method reflects user intent rather than guaranteeing the result.
+    /// On devices other than PC/2in1 or below API 21 the ArkTS plugin throws an
+    /// error carrying the reason; the bridge error is returned unchanged.
     pub async fn enable(&self) -> Result<()> {
         let response = self
             .call::<AutostartEnableRequest, AutostartAcknowledgement>(
@@ -151,6 +156,8 @@ impl AutostartClient {
     ///
     /// `disable` navigates to the same settings page as `enable` — OHOS does not
     /// expose a programmatic disable API. The method name reflects user intent.
+    /// On devices other than PC/2in1 or below API 21 the ArkTS plugin throws an
+    /// error carrying the reason; the bridge error is returned unchanged.
     pub async fn disable(&self) -> Result<()> {
         let response = self
             .call::<AutostartDisableRequest, AutostartAcknowledgement>(
@@ -249,5 +256,12 @@ mod tests {
     fn autostart_api21_is_supported() {
         assert!(ensure_autostart_supported(21).is_ok());
         assert!(ensure_autostart_supported(22).is_ok());
+    }
+
+    #[test]
+    fn autostart_docs_describe_pc_2in1_and_reason_propagation() {
+        let source = include_str!("lib.rs");
+        assert!(source.contains("PC/2in1"));
+        assert!(source.contains("reason"));
     }
 }

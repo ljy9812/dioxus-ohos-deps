@@ -513,6 +513,11 @@ pub enum NewWindowResponse {
 }
 
 /// Information about the webview that initiated a new window request.
+///
+/// OpenHarmony: placeholder only - the bridge's new-window event carries no
+/// opener handle, so on that platform this struct has no fields (an empty
+/// struct) and `WebViewBuilder::with_new_window_req_handler` receives it as
+/// a dummy value.
 #[derive(Debug)]
 pub struct NewWindowOpener {
   /// The instance of the webview that initiated the new window request.
@@ -551,6 +556,10 @@ unsafe impl Send for NewWindowOpener {}
 unsafe impl Sync for NewWindowOpener {}
 
 /// Window features of a window requested to open.
+///
+/// OpenHarmony: placeholder only - `size` and `position` are always `None`
+/// and `opener` is an empty [`NewWindowOpener`]; see
+/// `WebViewBuilder::with_new_window_req_handler` for why.
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct NewWindowFeatures {
@@ -1305,8 +1314,8 @@ impl<'a> WebViewBuilder<'a> {
   /// ## Platform-specific
   ///
   /// - **OpenHarmony:** three corrected semantics (committer
-  ///   Eulogizethesun/tauri#193): (1) the `bool` return value of all four event
-  ///   handlers is ignored -- but the default drop behavior is NOT unblockable:
+  ///   Eulogizethesun/tauri#193): (1) OHOS ignores the return value of all
+  ///   four event handlers -- but the default drop behavior is NOT unblockable:
   ///   ArkWeb consumes OS file drops by navigating to `file://<dropped file>`,
   ///   and the ArkTS layer's `onLoadIntercept` constantly intercepts that
   ///   navigation and forwards it as the drag-drop event, so the default
@@ -2652,27 +2661,20 @@ impl WebView {
   ///   actual layout.
   /// - **OpenHarmony**: cache-only -- the last bounds written at creation
   ///   (builder bounds) or by [`WebView::set_bounds`]. It is NOT a live
-  ///   geometry readback. The creation paths form a 2x2 matrix - webview
-  ///   kind (MAIN or child) times bounds mode (the default or an explicit
-  ///   `with_bounds`) - and the rows differ in what the cache holds (the
-  ///   public builder starts from `WebViewAttributes::default()`, whose
-  ///   bounds default to logical origin + 200x200; the `None` arm is
-  ///   unreachable through the builder, and the create-geometry style write
-  ///   is gated on `is_child && bounds.is_some()`):
-  ///   - MAIN, no explicit `with_bounds`: no create geometry is written, the
-  ///     webview keeps natural layout, and the cache holds the 200x200
-  ///     default placeholder - NOT the actual on-screen geometry, which
-  ///     follows the container;
-  ///   - MAIN, explicit `with_bounds`: no create geometry is written either,
-  ///     yet the cache holds the explicit rectangle - `bounds()` reports
-  ///     requested-but-never-applied geometry, the most misleading row;
-  ///   - child, no explicit `with_bounds`: the 200x200 default is itself
-  ///     written as the create geometry, so the cache matches the applied
-  ///     geometry - the default placeholder is real layout here;
-  ///   - child, explicit `with_bounds`: the explicit rectangle is written as
-  ///     the create geometry - the only creation row where the cache holds
-  ///     an explicitly requested rect that the render layer actually
-  ///     applied.
+  ///   geometry readback. Creation semantics (p3, design D7): both MAIN and
+  ///   child webviews apply an explicit bounds rect at creation, and the
+  ///   cache is seeded only when that create style write actually happens
+  ///   (the public builder starts from `WebViewAttributes::default()`, whose
+  ///   bounds default to logical origin + 200x200; the `None` arm is only
+  ///   reachable by explicitly resetting the bounds attribute):
+  ///   - MAIN or child, explicit `with_bounds` (including the 200x200
+  ///     builder default): the rectangle is written as the create geometry
+  ///     and seeded into the cache, so `bounds()` reports the rect the
+  ///     render layer applies;
+  ///   - bounds-less (`bounds: None`): no create geometry is written, the
+  ///     webview keeps natural layout (follows the container), and the
+  ///     cache stays at the [`Rect`] default - NOT the actual on-screen
+  ///     geometry.
   ///
   ///   `set_bounds` is not a creation path: it writes the requested
   ///   geometry, except that a dead bridge pump returns Err and writes
@@ -2707,14 +2709,12 @@ impl WebView {
   ///   flow); ArkUI-initiated layout changes (container relayout) are not
   ///   observed.
   /// - **OpenHarmony render semantics** (openspec ohos-webview-sizing): a
-  ///   CHILD create request with explicit bounds renders the webview at the
-  ///   requested size (not inflated to the container; the style write is
-  ///   child-only, so a MAIN create never carries bounds -- its `with_bounds`
-  ///   rect is cache-only, see the matrix above), and a runtime
-  ///   `set_bounds` applies position AND size for a full request and skips
-  ///   `i32::MIN` sentinel components on partial requests -- a SetSize-shaped
-  ///   partial applies size only, still flipping a natural-layout
-  ///   (bounds-less) webview away from container following; a
+  ///   create request (MAIN or child) with explicit bounds renders the
+  ///   webview at the requested size (not inflated to the container), and a
+  ///   runtime `set_bounds` applies position AND size for a full request and
+  ///   skips `i32::MIN` sentinel components on partial requests -- a
+  ///   SetSize-shaped partial applies size only, still flipping a
+  ///   natural-layout (bounds-less) webview away from container following; a
   ///   SetPosition-shaped first request (size pair = `i32::MIN` sentinel,
   ///   skipped by the ArkTS render layer) leaves natural layout in place. A
   ///   bounds-less webview keeps natural layout: it renders at "100%" and
@@ -2742,19 +2742,15 @@ impl WebView {
   /// components are screened on the cache read-back the same way as the
   /// sentinel (counted as "not set", see [`WebView::bounds`]). For a
   /// child webview the first `set_bounds` is an explicit-to-explicit geometry
-  /// update - the create geometry was already written (for children even the
-  /// 200x200 default is written as real layout), so the node is never in
-  /// natural layout and there is nothing to flip. Flipping happens on the
-  /// MAIN path only: BOTH MAIN creation rows start in natural layout (the
-  /// create style write is gated `is_child && bounds.is_some()`, so a MAIN
-  /// create never carries geometry -- even MAIN with explicit `with_bounds`
-  /// applies nothing at create, its requested rect is cache-only), and the
-  /// first `set_bounds` on either row flips it -- where "the first
-  /// `set_bounds`" means one carrying explicit width/height (a full request,
-  /// or a SetSize-shaped partial); a SetPosition-shaped first request (size
-  /// pair = `i32::MIN` sentinel, skipped by the ArkTS render layer) leaves
-  /// both rows in natural layout. See the render semantics note
-  /// on [`WebView::bounds`].
+  /// update - the create geometry was already written (even the 200x200
+  /// builder default is written as real layout), so the node is never in
+  /// natural layout and there is nothing to flip. Flipping happens only on a
+  /// bounds-less webview (`bounds: None`), which starts in natural layout
+  /// because no create style is written; the first `set_bounds` carrying
+  /// explicit width/height (a full request, or a SetSize-shaped partial)
+  /// flips it, while a SetPosition-shaped first request (size pair =
+  /// `i32::MIN` sentinel, skipped by the ArkTS render layer) leaves natural
+  /// layout in place. See the render semantics note on [`WebView::bounds`].
   pub fn set_bounds(&self, bounds: Rect) -> Result<()> {
     self.webview.set_bounds(bounds)
   }

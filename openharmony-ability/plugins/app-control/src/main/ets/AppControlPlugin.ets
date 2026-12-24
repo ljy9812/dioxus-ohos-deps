@@ -119,7 +119,12 @@ export class AppControlPlugin extends SyncPluginBase {
           "restart requires API level 12+ on OpenHarmony (restartApp is unavailable)",
         );
       }
-      applicationContext.restartApp(want);
+      try {
+        applicationContext.restartApp(want);
+      } catch (error) {
+        hilog.error(DOMAIN, "AppControl", "restartApp failed: %{public}s", String(error));
+        throw error as Error;
+      }
       return { typeName: RESTART_RESPONSE_TYPE, value: new BridgeAcknowledgement(true) };
     }
 
@@ -159,35 +164,55 @@ export class AppControlPlugin extends SyncPluginBase {
     if (action === "hide-ability") {
       expectBridgeRequestType(payload, PLUGIN_ID, action, HIDE_ABILITY_REQUEST_TYPE);
       const ctx = context.abilityContext;
-      ctx.hideAbility().catch((e: BusinessError): void => {
-        hilog.error(
-          DOMAIN,
-          "AppControl",
-          "hideAbility failed: %{public}d %{public}s",
-          e.code,
-          e.message,
+      if (typeof ctx.hideAbility !== "function") {
+        throw new Error(
+          "hide-ability requires API level 9+ on OpenHarmony (hideAbility is unavailable)",
         );
-      });
+      }
+      try {
+        ctx.hideAbility().catch((e: BusinessError): void => {
+          hilog.error(
+            DOMAIN,
+            "AppControl",
+            "hideAbility failed: %{public}d %{public}s",
+            e.code,
+            e.message,
+          );
+        });
+      } catch (error) {
+        hilog.error(DOMAIN, "AppControl", "hideAbility threw: %{public}s", String(error));
+        throw error as Error;
+      }
       return { typeName: HIDE_ABILITY_RESPONSE_TYPE, value: new BridgeAcknowledgement(true) };
     }
 
     if (action === "show-ability") {
       expectBridgeRequestType(payload, PLUGIN_ID, action, SHOW_ABILITY_REQUEST_TYPE);
       const ctx = context.abilityContext;
+      if (typeof ctx.startAbility !== "function") {
+        throw new Error(
+          "show-ability requires startAbility on OpenHarmony (startAbility is unavailable)",
+        );
+      }
       const want: Want = {
         bundleName: ctx.abilityInfo.bundleName,
         moduleName: ctx.abilityInfo.moduleName,
         abilityName: ctx.abilityInfo.name,
       };
-      ctx.startAbility(want).catch((e: BusinessError): void => {
-        hilog.error(
-          DOMAIN,
-          "AppControl",
-          "showAbility failed: %{public}d %{public}s",
-          e.code,
-          e.message,
-        );
-      });
+      try {
+        ctx.startAbility(want).catch((e: BusinessError): void => {
+          hilog.error(
+            DOMAIN,
+            "AppControl",
+            "showAbility failed: %{public}d %{public}s",
+            e.code,
+            e.message,
+          );
+        });
+      } catch (error) {
+        hilog.error(DOMAIN, "AppControl", "startAbility threw: %{public}s", String(error));
+        throw error as Error;
+      }
       return { typeName: SHOW_ABILITY_RESPONSE_TYPE, value: new BridgeAcknowledgement(true) };
     }
 

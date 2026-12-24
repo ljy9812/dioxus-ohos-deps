@@ -10,6 +10,10 @@ const RESOURCE_MANAGER_READY_EVENT = "resource-manager-ready";
 const RESOURCE_MANAGER_REF_TYPE = "ohos.resource.ResourceManagerRef";
 const RESOURCE_MANAGER_READY_RESPONSE_TYPE = "ohos.resource.ResourceManagerReadyResponse";
 
+interface ResourceManagerReadyResponse {
+  accepted: boolean;
+}
+
 /**
  * Resource manager wrapper plugin.
  *
@@ -34,12 +38,18 @@ export class ResourcePlugin extends AsyncPluginBase {
     if (manager === undefined) {
       throw new Error("ohos.resource requires abilityContext.resourceManager");
     }
-    context.invokeNativeSync(
+    const response = context.invokeNativeSync(
       RESOURCE_MANAGER_READY_EVENT,
       RESOURCE_MANAGER_REF_TYPE,
       RESOURCE_MANAGER_READY_RESPONSE_TYPE,
       manager as ESObject,
-    );
+    ) as ResourceManagerReadyResponse | boolean;
+    if (
+      response === false ||
+      (typeof response === "object" && response !== null && response.accepted === false)
+    ) {
+      throw new Error("Resource manager ready notification was rejected");
+    }
   }
 
   async invokeAsync(

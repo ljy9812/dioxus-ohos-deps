@@ -201,7 +201,9 @@ pub fn available<'a>(formats: impl IntoIterator<Item = &'a str> + Clone) -> Vec<
 }
 
 /// Typed UDS content and opaque general entries are different native layouts.
-/// Failed/absent individual representations stay absent; never invent bytes.
+/// Failed/absent individual representations stay absent and are logged as a
+/// warning; never invent bytes. A failed representation does not stop other
+/// representations of the same record from being collected.
 pub fn read_entry(
     native: &str,
     plain_text: impl FnOnce() -> Result<String>,
@@ -209,15 +211,34 @@ pub fn read_entry(
     general: impl FnOnce(&str) -> Result<Vec<u8>>,
 ) -> Option<Entry> {
     let bytes = match native {
-        "general.plain-text" => plain_text().ok()?.into_bytes(),
-        "general.html" => html().ok()?.into_bytes(),
-        _ => {
-            let bytes = general(native).ok()?;
-            if bytes.is_empty() {
+        "general.plain-text" => match plain_text() {
+            Ok(text) => text.into_bytes(),
+            Err(error) => {
+                openharmony_ability::warn!(
+                    "[ohos.clipboard] failed to read plain-text representation: {error}"
+                );
                 return None;
             }
-            bytes
-        }
+        },
+        "general.html" => match html() {
+            Ok(text) => text.into_bytes(),
+            Err(error) => {
+                openharmony_ability::warn!(
+                    "[ohos.clipboard] failed to read html representation: {error}"
+                );
+                return None;
+            }
+        },
+        _ => match general(native) {
+            Ok(bytes) if bytes.is_empty() => return None,
+            Ok(bytes) => bytes,
+            Err(error) => {
+                openharmony_ability::warn!(
+                    "[ohos.clipboard] failed to read representation '{native}': {error}"
+                );
+                return None;
+            }
+        },
     };
     Some(Entry {
         format: mime_type(native).into(),
@@ -449,6 +470,22 @@ mod tests {
             |_| panic!("no fallback"),
         )
         .is_none());
+    }
+
+    #[test]
+    fn failed_representation_does_not_drop_other_representations() {
+        let mut entries = Vec::new();
+        for format in ["general.plain-text", "general.html", "general.png"] {
+            if let Some(entry) = read_entry(
+                format,
+                || Err(ClipboardError::Native("plain-text read failed".into())),
+                || Ok("<b>ok</b>".into()),
+                |_| Err(ClipboardError::Native("general read failed".into())),
+            ) {
+                entries.push(entry);
+            }
+        }
+        assert_eq!(entries, vec![entry("text/html", b"<b>ok</b>")]);
     }
 
     #[cfg(feature = "api-18")]

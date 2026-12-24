@@ -34,6 +34,8 @@ const SUBSCRIPTIONS_TYPE = "ohos.accessibility.Subscriptions";
 const SEND_EVENT_REQUEST_TYPE = "ohos.accessibility.SendEventRequest";
 const LIVE_ANNOUNCEMENT_TYPE = "ohos.accessibility.LiveAnnouncement";
 
+interface EmptySubscriptionsRequest {}
+
 interface AccessibilitySubscriptions {
   screenReader: boolean;
   motionIds: string[];
@@ -331,11 +333,12 @@ export class AccessibilityPlugin extends AsyncPluginBase {
     if (!context.isActive() || this.disposed) {
       throw new Error("Accessibility subscription context is inactive");
     }
+    const emptyRequest: EmptySubscriptionsRequest = {};
     const subscriptions = context.invokeNativeSync(
       "subscriptions-ready",
       SUBSCRIPTIONS_REQUEST_TYPE,
       SUBSCRIPTIONS_TYPE,
-      {} as ESObject,
+      emptyRequest,
     ) as AccessibilitySubscriptions;
     if (
       !subscriptions ||
@@ -424,7 +427,17 @@ export class AccessibilityPlugin extends AsyncPluginBase {
     const handler = this.motionHandler;
     if (handler !== null) {
       // Keep the exact callback identity available for retry after a failed off.
-      accessibility.offAnimationReduceStateChange(handler);
+      try {
+        accessibility.offAnimationReduceStateChange(handler);
+      } catch (error) {
+        hilog.error(
+          DOMAIN,
+          "Accessibility",
+          "offAnimationReduceStateChange failed: %{public}s",
+          String(error),
+        );
+        throw new Error(`offAnimationReduceStateChange failed: ${String(error)}`);
+      }
       this.motionHandler = null;
     }
   }

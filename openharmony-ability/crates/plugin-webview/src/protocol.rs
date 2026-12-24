@@ -66,6 +66,13 @@ pub use ohos_web_binding::CustomProtocolOption as WebviewProtocolOptions;
 pub struct WebviewProtocol;
 
 impl WebviewProtocol {
+    /// Declares `scheme` with ArkWeb's process-global custom-protocol options.
+    ///
+    /// Idempotent: registering the same `scheme` again with identical options
+    /// returns `Ok(())` without a second native registration. Registering the
+    /// same `scheme` with different options returns an explicit error
+    /// ("already registered with different options"), as does registering a new
+    /// scheme after the engine was initialized, sealed, or flushed.
     pub fn register(scheme: impl AsRef<str>, options: WebviewProtocolOptions) -> Result<()> {
         let scheme = scheme.as_ref();
         validate_scheme(scheme)?;
@@ -1282,12 +1289,8 @@ fn install_https_declaration(
                     header_values.clone(),
                     body,
                 );
-                match callbacks::https_intercept_decision(&session, request) {
-                    Ok(decision) if decision.handled => {
-                        responder_for(shared).respond(https_intercept_response(decision));
-                    }
-                    _ => responder_for(shared).respond(not_found_response()),
-                }
+                let decision = callbacks::https_intercept_decision(&session, request);
+                respond_https_decision(decision, responder_for(shared));
             });
         } else {
             let request = https_request_parts(
@@ -1299,11 +1302,8 @@ fn install_https_declaration(
                 header_values,
                 None,
             );
-            let decision = match callbacks::https_intercept_decision(&session, request) {
-                Ok(decision) if decision.handled => decision,
-                _ => return false,
-            };
-            responder_for(shared).respond(https_intercept_response(decision));
+            let decision = callbacks::https_intercept_decision(&session, request);
+            respond_https_decision(decision, responder_for(shared));
         }
         true
     });
@@ -1342,6 +1342,8 @@ fn https_protocol_for_url(url: &str) -> Option<&str> {
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    // Bracketed IPv6 literals (closed or unclosed) are rejected: the custom
+    // protocol scheme is extracted only from `<label>.localhost` hostnames.
     if host_port.starts_with('[') {
         return None;
     }
@@ -1362,6 +1364,22 @@ fn https_protocol_for_url(url: &str) -> Option<&str> {
         return None;
     }
     Some(label)
+}
+
+/// Delivers the https-intercept decision to `responder`.
+///
+/// Unhandled decisions (passthrough, stale controller, callback error) are
+/// converted to a 404 response in both the body and no-body branches; the
+/// native handler always claims the request (`return true`) instead of
+/// passing it through to the network.
+fn respond_https_decision(
+    decision: Result<WebviewHttpsInterceptResponse>,
+    responder: WebviewProtocolResponder,
+) {
+    match decision {
+        Ok(decision) if decision.handled => responder.respond(https_intercept_response(decision)),
+        _ => responder.respond(not_found_response()),
+    }
 }
 
 fn https_intercept_response(response: WebviewHttpsInterceptResponse) -> WebviewProtocolResponse {
@@ -1603,6 +1621,8 @@ mod tests {
         );
         assert_eq!(https_protocol_for_url("https://[::1]:8443/x"), None);
         assert_eq!(https_protocol_for_url("https://[2001:db8::1]/x"), None);
+        assert_eq!(https_protocol_for_url("https://[::1/x"), None);
+        assert_eq!(https_protocol_for_url("https://user@[::1]:80/x"), None);
         assert_eq!(
             https_protocol_for_url("https://asset.localhost?q=1"),
             Some("asset")
@@ -1629,6 +1649,109 @@ mod tests {
         assert_eq!(https_protocol_for_url("https://asset.LOCALHOST/x"), None);
         assert_eq!(https_protocol_for_url("https://.localhost/x"), None);
         assert_eq!(https_protocol_for_url("https://.localhost:8443/x"), None);
+    }
+
+    #[test]
+    fn https_intercept_unhandled_body_responds_404() {
+        let captured = Arc::new(Mutex::new(None));
+        let captured_for_cb = Arc::clone(&captured);
+        let responder = WebviewProtocolResponder {
+            responder: Some(Box::new(move |response| {
+                if let Ok(mut slot) = captured_for_cb.lock() {
+                    *slot = Some(response);
+                }
+            })),
+            shared: None,
+        };
+        let decision = Ok(WebviewHttpsInterceptResponse::passthrough());
+        respond_https_decision(decision, responder);
+        let response = captured
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .expect("responder receives the response");
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        assert!(response.body().is_empty());
+    }
+
+    #[test]
+    fn https_intercept_unhandled_no_body_responds_404() {
+        let captured = Arc::new(Mutex::new(None));
+        let captured_for_cb = Arc::clone(&captured);
+        let responder = WebviewProtocolResponder {
+            responder: Some(Box::new(move |response| {
+                if let Ok(mut slot) = captured_for_cb.lock() {
+                    *slot = Some(response);
+                }
+            })),
+            shared: None,
+        };
+        let decision = Err(Error::from_reason("callback failed"));
+        respond_https_decision(decision, responder);
+        let response = captured
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .expect("responder receives the response");
+        assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+        assert!(response.body().is_empty());
+    }
+
+    #[test]
+    fn https_intercept_handler_has_no_passthrough_return_false() {
+        let source = include_str!("protocol.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(source);
+        assert!(production.contains("respond_https_decision("));
+        assert!(!production.contains("_ => return false,"));
+    }
+
+    #[test]
+    fn scheme_registration_needed_same_options_is_idempotent() {
+        let mut state = EngineSchemeState::default();
+        state.schemes.insert("asset".to_owned(), 7);
+        assert!(!scheme_registration_needed(&state, "asset", 7).unwrap());
+        assert_eq!(state.schemes.len(), 1);
+    }
+
+    #[test]
+    fn scheme_registration_needed_rejects_different_options() {
+        let mut state = EngineSchemeState::default();
+        state.schemes.insert("asset".to_owned(), 7);
+        let error = scheme_registration_needed(&state, "asset", 8).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("already registered with different options"));
+    }
+
+    #[test]
+    fn scheme_registration_needed_rejects_sealed_and_engine_initialized() {
+        let mut sealed = EngineSchemeState {
+            sealed: true,
+            ..EngineSchemeState::default()
+        };
+        assert!(scheme_registration_needed(&sealed, "late", 7).is_err());
+
+        let mut flushed = EngineSchemeState {
+            flushed: true,
+            ..EngineSchemeState::default()
+        };
+        assert!(scheme_registration_needed(&flushed, "late", 7).is_err());
+
+        let mut initialized = EngineSchemeState {
+            engine_initialized: true,
+            ..EngineSchemeState::default()
+        };
+        assert!(scheme_registration_needed(&initialized, "late", 7).is_err());
+
+        sealed.schemes.insert("asset".to_owned(), 7);
+        assert!(!scheme_registration_needed(&sealed, "asset", 7).unwrap());
+        initialized.schemes.insert("asset".to_owned(), 7);
+        assert!(!scheme_registration_needed(&initialized, "asset", 7).unwrap());
+        flushed.schemes.insert("asset".to_owned(), 7);
+        assert!(!scheme_registration_needed(&flushed, "asset", 7).unwrap());
     }
 
     #[test]

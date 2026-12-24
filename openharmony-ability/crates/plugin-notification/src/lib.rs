@@ -245,6 +245,17 @@ impl_bridge_napi_type!(NotificationResponse, "ohos.notification.Response");
 pub struct NotificationEmptyRequest {}
 impl_bridge_napi_type!(NotificationEmptyRequest, "ohos.notification.EmptyRequest");
 
+/// Result of `is-enabled` / `request-enable` notification permission queries.
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct NotificationEnabledResponse {
+    pub enabled: bool,
+}
+impl_bridge_napi_type!(
+    NotificationEnabledResponse,
+    "ohos.notification.EnabledResponse"
+);
+
 #[derive(Clone)]
 pub struct NotificationClient {
     bridge: BridgeRuntime,
@@ -318,6 +329,39 @@ impl NotificationClient {
             .await?;
         Ok(response.accepted)
     }
+
+    /// Returns whether notification permission is currently enabled for this app.
+    ///
+    /// Capability and session errors from the ArkTS side propagate unchanged via `?`.
+    pub async fn is_enabled(&self) -> Result<bool> {
+        let response = self
+            .bridge
+            .call_async::<NotificationBridgePlugin, NotificationEmptyRequest, NotificationEnabledResponse>(
+                "is-enabled",
+                NotificationEmptyRequest {},
+                BridgeCallOptions::default(),
+            )
+            .await?;
+        Ok(response.enabled)
+    }
+
+    /// Requests notification permission from the user and returns whether it is
+    /// enabled after the request resolves.
+    ///
+    /// The ArkTS side rejects capability/session failures instead of swallowing
+    /// them; errors propagate unchanged via `?`. Uses a 120s timeout because the
+    /// system permission dialog waits for user interaction.
+    pub async fn request_enable(&self) -> Result<bool> {
+        let response = self
+            .bridge
+            .call_async::<NotificationBridgePlugin, NotificationEmptyRequest, NotificationEnabledResponse>(
+                "request-enable",
+                NotificationEmptyRequest {},
+                BridgeCallOptions::default().with_timeout_ms(120_000),
+            )
+            .await?;
+        Ok(response.enabled)
+    }
 }
 
 /// Extension trait providing the `notification()` client on [`OpenHarmonyApp`].
@@ -335,8 +379,9 @@ impl NotificationExt for OpenHarmonyApp {
 mod tests {
     use super::{
         DismissNotificationRequest, NotificationAcknowledgement, NotificationAction,
-        NotificationBridgePlugin, NotificationEmptyRequest, NotificationResponse,
-        NotificationResponseRequest, SetBadgeRequest, ShowNotificationRequest,
+        NotificationBridgePlugin, NotificationEmptyRequest, NotificationEnabledResponse,
+        NotificationResponse, NotificationResponseRequest, SetBadgeRequest,
+        ShowNotificationRequest,
     };
     use openharmony_ability::{BridgeContextRequirement, BridgeNapiType, BridgePlugin};
 
@@ -375,6 +420,25 @@ mod tests {
             NotificationEmptyRequest::TYPE_NAME,
             "ohos.notification.EmptyRequest"
         );
+        assert_eq!(
+            NotificationEnabledResponse::TYPE_NAME,
+            "ohos.notification.EnabledResponse"
+        );
+    }
+
+    #[test]
+    fn notification_enabled_api_contracts() {
+        let source = include_str!("lib.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(source);
+        assert!(production.contains("\"is-enabled\""));
+        assert!(production.contains("\"request-enable\""));
+        assert!(production.contains("pub async fn is_enabled(&self) -> Result<bool>"));
+        assert!(production.contains("pub async fn request_enable(&self) -> Result<bool>"));
+        assert!(production.contains("with_timeout_ms(120_000)"));
+        assert!(!production.contains("catch {"));
     }
 
     #[test]

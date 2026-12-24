@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Allow `native_ability` (and its local unit tests) to compile against pre-API-26 SDK declarations
+  (such as HarmonyOS 6.1.1 / API 24) by typing the guarded `zLevelAboveParentLoosened` assignment
+  through a local `SubWindowOptions` extension. Runtime behavior is unchanged: the field is still
+  only set when `deviceInfo.sdkApiVersion >= 26` (#167).
+- **Breaking (behavioral)**: a failed window-creation settlement (`registered = false`) is now
+  terminal. `OpenHarmonyApp::is_window_ready` returns `false` and `is_window_failed` returns `true`
+  for a failed window until the same id settles successfully or the session resets;
+  `take_window_failed` and `take_failed_window_ids` report each failure once without clearing the
+  terminal failed state. A synchronous `create_os_window` TSFN dispatch failure no longer leaves a
+  failed marker for an id the caller never received.
+- Add `MenuClient::is_active()` and `StatusBarClient::is_active()` so downstream menu and tray
+  adapters (such as `muda` and `tray-icon`) can detect retired session clients and rebuild them when
+  an Ability session is recreated.
+- `NativeAbility.onPrepareToTerminate` / `onPrepareToTerminateAsync` (invoked by the system for
+  Ability pre-termination when the host declares `ohos.permission.PREPARE_APP_TERMINATE`, such as
+  Dock/system close on API 15+ or Ability close on API 12–14; API 15+ title-bar close buttons
+  continue to route through per-window `windowWillClose`) run the lifecycle `onPrepareToTerminate`
+  probes before calling `requestWindowClose`, so an app-level probe veto stops termination before
+  `CloseRequested` is dispatched. Independent windows (`NativeWindowAbility`) keep the per-window
+  close flow only.
+- `reveal-in-dir` uses the implicit vendor-neutral `ohos.want.action.viewData` Want targeting
+  `uri: "filemanager://openDirectory"` (`parameters.fileUri` + `external_storage_uuid: "LOCAL"`),
+  with explicit error mapping for unsupported and invalid-context results.
 - **Breaking**: `StageEventType` no longer implements `From<i32>`; use `TryFrom<i32>` instead.
   Unknown stage-event codes now return the raw value so the lifecycle dispatcher can log and
   drop the event instead of panicking.
@@ -89,8 +112,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-display origin offset and unfocused cache fallback.
 - **Breaking**: `drain_pending_window_closes` / `drain_pending_window_status` are replaced by
   `Event::WindowCloseRequested { window_id }` / `Event::WindowStatusChanged { window_id, status }`,
-  and `openharmony_ability_plugin_continuation::set_continuation_data` moves onto
-  `ContinuationClient::set_continuation_data(&self, data)`.
+  and continuation snapshot data is stored directly on `OpenHarmonyApp`
+  (`is_continuation_restore`, `take_continuation_data`, `set_continue_snapshot`); the separate
+  continuation facade crate was removed.
+
+- Rebuild the unified `demo` app as `Native Bridge Lab` (#170): split the page shell, pinned header,
+  tabs, persistent `DefaultXComponent` surface, and sub-window into dedicated ArkTS components with
+  typed per-tab state, localized `base` / `en_US` / `zh_CN` copy, light/dark color palettes meeting
+  4.5:1 contrast, 44vp touch targets, a compact details toggle, and main-window card search/filter
+  isolated from the sub-window controls.
+- Expand demo verification to 33 stable check IDs (`BRIDGE-01..08`, `WEBVIEW-01..04`,
+  `PLATFORM-01..19`, `RESOURCE-01`, `SUBWINDOW-01`): add the Bridge safe suite with concurrency
+  guards, active WebView tag routing across standard/composed/bottom mounts, safe `AppControl`
+  color-mode switching and restore, audio pause/replay/release controls, read-only `SystemState`,
+  `Clipboard`, `Notification`, `Navigation` bottom-bar slots, window geometry/prompt (API 19+),
+  URL scheme declaration checks, and HMS/OpenHarmony capability prerequisite probes
+  ([demo/README.md](demo/README.md), [demo/README.zh-CN.md](demo/README.zh-CN.md),
+  [demo/DEVICE-VERIFICATION.md](demo/DEVICE-VERIFICATION.md)).
+- Add host contract tests (`pnpm run test:demo`, run in PR CI) and a configurable HDC scenario
+  runner (`pnpm run demo:smoke`) with 13 checked-in JSON scenarios under `demo/scenarios/`,
+  scroll-clipping-aware target lookup, deadline-bounded subprocess timeouts, atomic screenshot
+  publishing, and `--validate` / `--list` / `--help` offline modes.
+- Record per-device verification for the MatePad Pro 12-inch tablet and HUAWEI nova 13 phone in
+  [demo/DEVICE-VERIFICATION.md](demo/DEVICE-VERIFICATION.md), including the phone-discovered
+  single-column scroll budget and `waitForButton` scroll support.
 
 ## [1.0.0-beta.3]
 
@@ -173,15 +218,14 @@ Package changelogs below contain capability-specific notes and existing release 
 | audio | [crate](crates/plugin-audio/CHANGELOG.md) | [HAR](plugins/audio/CHANGELOG.md) |
 | autostart | [crate](crates/plugin-autostart/CHANGELOG.md) | [HAR](plugins/autostart/CHANGELOG.md) |
 | clipboard | [crate](crates/plugin-clipboard/CHANGELOG.md) | [HAR](plugins/clipboard/CHANGELOG.md) |
-| continuation | [crate](crates/plugin-continuation/CHANGELOG.md) | Core lifecycle facade |
 | deep-link | [crate](crates/plugin-deep-link/CHANGELOG.md) | [HAR](plugins/deep-link/CHANGELOG.md) |
-| fault-injection | [crate](crates/plugin-fault-injection/CHANGELOG.md) | [HAR](plugins/faultinjection/CHANGELOG.md) |
+| fault-injection | [crate](crates/plugin-fault-injection/CHANGELOG.md) | [HAR](plugins/fault-injection/CHANGELOG.md) |
 | files | [crate](crates/plugin-files/CHANGELOG.md) | [HAR](plugins/files/CHANGELOG.md) |
 | menu | [crate](crates/plugin-menu/CHANGELOG.md) | [HAR](plugins/menu/CHANGELOG.md) |
+| navigation | [crate](crates/plugin-navigation/CHANGELOG.md) | [HAR](plugins/navigation/CHANGELOG.md) |
 | notification | [crate](crates/plugin-notification/CHANGELOG.md) | [HAR](plugins/notification/CHANGELOG.md) |
 | permission | [crate](crates/plugin-permission/CHANGELOG.md) | [HAR](plugins/permission/CHANGELOG.md) |
 | resource | [crate](crates/plugin-resource/CHANGELOG.md) | [HAR](plugins/resource/CHANGELOG.md) |
-| screenshot | [crate](crates/plugin-screenshot/CHANGELOG.md) | Uses [WebView HAR](plugins/webview/CHANGELOG.md) |
 | statusbar | [crate](crates/plugin-statusbar/CHANGELOG.md) | [HAR](plugins/statusbar/CHANGELOG.md) |
 | system-state | [crate](crates/plugin-system-state/CHANGELOG.md) | [HAR](plugins/system-state/CHANGELOG.md) |
 | updater | [crate](crates/plugin-updater/CHANGELOG.md) | [HAR](plugins/updater/CHANGELOG.md) |

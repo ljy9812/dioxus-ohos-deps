@@ -670,4 +670,30 @@ mod tests {
         assert!(result.is_ok());
         assert!(slot.read().unwrap().is_none());
     }
+
+    #[test]
+    fn failed_unsubscribe_keeps_newer_handler() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slot = RwLock::new(None);
+        let old: StateChangeHandler = Arc::new(|_| {});
+        *slot.write().unwrap() = Some(old);
+        let new_fired = Arc::new(AtomicBool::new(false));
+        let new_flag = Arc::clone(&new_fired);
+        let new_handler: StateChangeHandler = Arc::new(move |_| {
+            new_flag.store(true, Ordering::Relaxed);
+        });
+
+        let result = block_on_ready(unsubscribe_with(&slot, || async {
+            *slot.write().unwrap() = Some(new_handler);
+            Err(Error::from_reason("bridge unavailable"))
+        }));
+        assert!(result.is_err());
+        let current = slot
+            .read()
+            .unwrap()
+            .clone()
+            .expect("newer handler stays registered after failed unsubscribe");
+        current(true);
+        assert!(new_fired.load(Ordering::Relaxed));
+    }
 }

@@ -1,6 +1,7 @@
 import deviceInfo from "@ohos.deviceInfo";
 import { BusinessError } from "@kit.BasicServicesKit";
 import { image } from "@kit.ImageKit";
+import { hilog } from "@kit.PerformanceAnalysisKit";
 import { url } from "@kit.ArkTS";
 import wantAgent, { WantAgent } from "@ohos.app.ability.wantAgent";
 import { notificationManager } from "@kit.NotificationKit";
@@ -21,8 +22,11 @@ const EMPTY_REQUEST_TYPE = "ohos.notification.EmptyRequest";
 const SHOW_REQUEST_TYPE = "ohos.notification.PublishRequest";
 const DISMISS_REQUEST_TYPE = "ohos.notification.DismissRequest";
 const ACKNOWLEDGEMENT_TYPE = "ohos.notification.Acknowledgement";
+const ENABLED_RESPONSE_TYPE = "ohos.notification.EnabledResponse";
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_RESPONSE_SCHEME = "ohos-notification";
+const HILOG_DOMAIN = 0x0000;
+const HILOG_TAG = "NotificationPlugin";
 
 export interface NotificationPluginOptions {
   /** URI scheme consumed by the application's onNewWant handler, without ':'. */
@@ -63,6 +67,10 @@ class NotificationResponse {
 
 interface DismissRequest {
   tag: string;
+}
+
+interface NotificationEnabledResponse {
+  enabled: boolean;
 }
 
 // The URI is delivered to NativeAbility.onNewWant when the notification is tapped.
@@ -220,11 +228,25 @@ export class NotificationPlugin extends AsyncPluginBase {
       if (silent && deviceInfo.sdkApiVersion < 23) {
         throw new Error("Silent notification flags require API 23 or later");
       }
-      if (!(await notificationManager.isNotificationEnabled())) {
+      let enabled = false;
+      try {
+        enabled = await notificationManager.isNotificationEnabled();
+      } catch (error) {
+        throw new Error(`Failed to query notification permission: ${String(error)}`);
+      }
+      if (!enabled) {
         if (!context.isActive()) {
           throw new Error("Notification bridge session ended before authorization");
         }
         await notificationManager.requestEnableNotification(context.abilityContext);
+        try {
+          enabled = await notificationManager.isNotificationEnabled();
+        } catch (error) {
+          throw new Error(`Failed to query notification permission: ${String(error)}`);
+        }
+        if (!enabled) {
+          throw new Error("Notification permission was not granted");
+        }
       }
       if (!context.isActive()) {
         throw new Error("Notification bridge session ended during authorization");
@@ -350,18 +372,72 @@ export class NotificationPlugin extends AsyncPluginBase {
       } finally {
         try {
           await avatar?.release();
-        } catch {}
+        } catch (error) {
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, "Avatar release failed: %{public}s", String(error));
+        }
         try {
           await avatarSource?.release();
-        } catch {}
+        } catch (error) {
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, "Avatar source release failed: %{public}s", String(error));
+        }
         try {
           await icon?.release();
-        } catch {}
+        } catch (error) {
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, "Icon release failed: %{public}s", String(error));
+        }
         try {
           await source?.release();
-        } catch {}
+        } catch (error) {
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, "Image source release failed: %{public}s", String(error));
+        }
       }
       return { typeName: ACKNOWLEDGEMENT_TYPE, value: new BridgeAcknowledgement(true) };
+    }
+
+    if (action === "is-enabled") {
+      expectBridgeRequestType(payload, this.id, action, EMPTY_REQUEST_TYPE);
+      // Probe by capability instead of a hardcoded API level so unsupported
+      // devices report a readable error.
+      if (typeof notificationManager.isNotificationEnabled !== "function") {
+        throw new Error("isNotificationEnabled is not available on this device");
+      }
+      let enabled = false;
+      try {
+        enabled = await notificationManager.isNotificationEnabled();
+      } catch (error) {
+        throw new Error(`Failed to query notification permission: ${String(error)}`);
+      }
+      if (!context.isActive()) {
+        throw new Error("Notification bridge session ended during is-enabled");
+      }
+      return { typeName: ENABLED_RESPONSE_TYPE, value: { enabled } as NotificationEnabledResponse };
+    }
+
+    if (action === "request-enable") {
+      expectBridgeRequestType(payload, this.id, action, EMPTY_REQUEST_TYPE);
+      // API 9 and API 12 expose different requestEnableNotification overload
+      // signatures (callback vs promise); capability checks avoid pinning a
+      // version number.
+      if (typeof notificationManager.requestEnableNotification !== "function") {
+        throw new Error("requestEnableNotification is not available on this device");
+      }
+      if (typeof notificationManager.isNotificationEnabled !== "function") {
+        throw new Error("isNotificationEnabled is not available on this device");
+      }
+      if (!context.isActive()) {
+        throw new Error("Notification bridge session ended before authorization");
+      }
+      await notificationManager.requestEnableNotification(context.abilityContext);
+      let enabled = false;
+      try {
+        enabled = await notificationManager.isNotificationEnabled();
+      } catch (error) {
+        throw new Error(`Failed to query notification permission: ${String(error)}`);
+      }
+      if (!context.isActive()) {
+        throw new Error("Notification bridge session ended during request-enable");
+      }
+      return { typeName: ENABLED_RESPONSE_TYPE, value: { enabled } as NotificationEnabledResponse };
     }
 
     if (action === "dismiss") {

@@ -9,12 +9,13 @@ use openharmony_ability::window::{set_cursor_grab, set_window_privacy_mode, Wind
 use openharmony_ability::{
   Configuration, OpenHarmonyApp, Rect, Size as AbilitySize, WindowPosition,
 };
+use openharmony_ability_plugin_app_control::AppControlExt;
 use openharmony_ability_plugin_window::WindowExt;
 
 use crate::dpi::{PhysicalPosition, PhysicalSize, PixelUnit, Position, Size};
 use crate::error::{self};
 use crate::monitor;
-use crate::ohos_pure::{self, DeferredOutcome, VisibilityMirror};
+use crate::ohos_pure::{self, VisibilityMirror};
 use crate::window::{self, Fullscreen, ResizeDirection, Theme, WindowSizeConstraints};
 
 use super::event_loop::{
@@ -852,8 +853,10 @@ pub(crate) struct Window {
   //   - theme: per-window field removed, now reads global APP_THEME_OVERRIDE +
   //     app.config() colorMode (continuously refreshed by ConfigChanged).
   //   See doc/OHOS窗口遗留问题.md in the tauri repo (issue 5, 5.1/5.2/5.3).
-  /// always_on_top intent flag (written for UIAbility-kind windows only; see set_always_on_top).
-  always_on_top: AtomicBool,
+  /// always_on_top intent flag (written for UIAbility-kind windows only; see
+  /// set_always_on_top). Shared through an `Arc` so the deferred dispatch can
+  /// roll the mirror back when the async topmost call is rejected (design D5).
+  always_on_top: Arc<AtomicBool>,
   /// Decoration button availability bitfield. bit0 closable, bit1 maximizable,
   /// bit2 minimizable, bit3 resizable. Defaults to 0b1111=15 (all enabled).
   ///
@@ -1346,7 +1349,7 @@ impl Window {
       mirror: mirror.clone(),
       decorations: AtomicBool::new(window_attrs.decorations),
       transparent: window_attrs.transparent,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(constraint_px(constraints.min_width)),
       min_inner_height: AtomicU32::new(constraint_px(constraints.min_height)),
@@ -1484,17 +1487,6 @@ impl Window {
     Ok(win)
   }
 
-  /// Returns the cached bridge client without a re-fetch attempt (#184): for
-  /// direct-read points that must keep their existing None semantics (degrade
-  /// to NotSupported / skip) and must not hold the lock across dispatch.
-  fn cached_client(&self) -> Option<openharmony_ability_plugin_window::WindowClient> {
-    self
-      .window_client
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner())
-      .clone()
-  }
-
   /// Returns a clone of the bridge client for dispatching an async window
   /// operation, lazily re-fetching it through the app handle when the cache
   /// is empty (#184): a window constructed before the bridge runtime was
@@ -1614,27 +1606,6 @@ impl Window {
       make_future,
       Some(Box::new(on_unresolved)),
     );
-  }
-
-  /// Dispatches an async setter via the cached client when available, or
-  /// queues a deferred op when the client is not yet initialized. Returns the
-  /// pure dispatch decision.
-  fn dispatch_setter<F, Fut>(&self, op: &str, make_future: F) -> DeferredOutcome
-  where
-    F: FnOnce(openharmony_ability_plugin_window::WindowClient) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-  {
-    let cached = self.cached_client();
-    let outcome = ohos_pure::deferred_setter_outcome(cached.is_some(), self.window_id);
-    match outcome {
-      DeferredOutcome::NotSupported => {}
-      DeferredOutcome::Dispatch => match cached {
-        Some(client) => self.spawn_or_queue(make_future(client)),
-        None => self.spawn_or_queue_deferred(op, make_future),
-      },
-      DeferredOutcome::Queue => self.spawn_or_queue_deferred(op, make_future),
-    }
-    outcome
   }
 
   /// #168 (design D1): seed/replay the creation-time attrs at build() tail.
@@ -1787,9 +1758,10 @@ impl Window {
         let physical = position.to_physical::<i32>(scale);
         (physical.x, physical.y)
       });
-      let background_color = attrs
-        .background_color
-        .map(|(r, g, b, _)| format!("#{r:02X}{g:02X}{b:02X}"));
+      // `rgba_to_ohos_color` encodes 0xAARRGGBB (alpha preserved) and maps a
+      // transparent window to Some(0); the creation plan carries that value
+      // through unchanged (design D5).
+      let background_color = rgba_to_ohos_color(self.transparent, attrs.background_color);
       let preferred_theme = attrs.preferred_theme.map(|theme| match theme {
         Theme::Dark => "dark".to_owned(),
         _ => "light".to_owned(),
@@ -1826,7 +1798,7 @@ impl Window {
           }
         });
       }
-      if let Some(color_u32) = rgba_to_ohos_color(self.transparent, attrs.background_color) {
+      if let Some(color_u32) = creation.background_color {
         self.spawn_or_queue_deferred("seed_creation_attrs", move |client| async move {
           if let Err(e) = client.set_window_background_color(0, color_u32).await {
             log::warn!(
@@ -2004,8 +1976,8 @@ impl Window {
     // one lock from the system's drawableRect snapshot (issue
     // Eulogizethesun/tauri#97): window position + drawable offset. Sub-windows
     // get offset (0,0) naturally (no system title bar).
-    // (G7: the mirrored rects track the MAIN window, so this getter is only
-    // meaningful for main/UIAbility windows regardless.)
+    // Both rect tables are keyed by `window_id` (per-window HashMap in
+    // openharmony-ability `geometry.rs`), so every window reads its own rect.
     let rect = self.app.inner_rect_for(self.window_id.unwrap_or(0));
     Ok(PhysicalPosition::new(rect.left, rect.top))
   }
@@ -2047,12 +2019,9 @@ impl Window {
     // call fails and we WARN + SKIP — never resize to a guessed size.
     let s = size.to_physical::<u32>(self.scale_factor());
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_inner_size") else {
-        return;
-      };
       let w = s.width as i64;
       let h = s.height as i64;
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_inner_size", move |client| async move {
         if let Err(e) = client.resize_inner_window(window_id, w, h).await {
           log::warn!(
             "[tao-ohos] set_inner_size NOT applied for window {}: resize-inner failed (precise decor unavailable): {:?}",
@@ -2097,12 +2066,9 @@ impl Window {
   pub fn set_outer_position(&self, position: Position) {
     if let Some(window_id) = self.window_id {
       let physical = position.to_physical::<i32>(self.scale_factor());
-      let Some(client) = self.bridge_client("set_outer_position") else {
-        return;
-      };
       let x = physical.x as i64;
       let y = physical.y as i64;
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_outer_position", move |client| async move {
         if let Err(e) = client.move_window_to(window_id, x, y).await {
           log::warn!(
             "[tao-ohos] move_window_to failed for window {}: {:?}",
@@ -2115,15 +2081,28 @@ impl Window {
   }
 
   pub fn outer_size(&self) -> PhysicalSize<u32> {
-    let window = self.app.outer_rect_for(self.window_id.unwrap_or(0));
-    // window_rect is set by ArkTS callback, may be (0,0,0,0) initially
-    // fallback to content_rect if not yet initialized
+    let window_id = self.window_id.unwrap_or(0);
+    let window = self.app.outer_rect_for(window_id);
+    // window_rect is set by ArkTS callback, may be (0,0,0,0) initially.
     if window.width > 0 && window.height > 0 {
-      PhysicalSize::new(window.width as _, window.height as _)
-    } else {
-      let content = self.app.content_rect();
-      PhysicalSize::new(content.width as _, content.height as _)
+      return PhysicalSize::new(window.width as _, window.height as _);
     }
+    // Fallback only for the main window (id 0): `content_rect()` is the
+    // app-level main-window snapshot. Sub-windows fall back to their own inner
+    // rect and finally to zero (with a debug log) — never the main window's
+    // content rect.
+    if self.window_id == Some(0) {
+      let content = self.app.content_rect();
+      return PhysicalSize::new(content.width as _, content.height as _);
+    }
+    let inner = self.app.inner_rect_for(window_id);
+    if inner.width > 0 && inner.height > 0 {
+      return PhysicalSize::new(inner.width as _, inner.height as _);
+    }
+    log::debug!(
+      "[tao-ohos] outer_size: window {window_id} has no rect yet; reporting zero"
+    );
+    PhysicalSize::new(0, 0)
   }
 
   pub fn set_min_inner_size(&self, size: Option<Size>) {
@@ -2167,16 +2146,13 @@ impl Window {
     // OHOS setWindowTitle (API 15, Promise form). Main window + sub-windows
     // both support title text. Only visible when decorations enabled (decorEnabled=true).
     // Icon is NOT changeable at runtime.
-    // Cache the intent for `title()`: even when the dispatch below fails, the
-    // cache reflects what the app last asked for (app-owned intent mirror,
-    // same family as the decorations bit).
+    // Cache the intent for `title()` FIRST (before the deferred dispatch):
+    // even when the dispatch below fails, the cache reflects what the app last
+    // asked for (app-owned intent mirror, same family as the decorations bit).
     *ohos_pure::lock_or_recover(&self.title) = Some(title.to_string());
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_title") else {
-        return;
-      };
       let title = title.to_string();
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_title", move |client| async move {
         if let Err(e) = client.set_window_title(window_id, title).await {
           log::warn!(
             "[tao-ohos] set_window_title failed for window {}: {:?}",
@@ -2189,45 +2165,77 @@ impl Window {
   }
 
   pub fn set_visible(&self, visibility: bool) {
-    // window_id 0 (main window) is valid for restore/show/move/resize/maximize,
-    // so no `window_id > 0` guard here -- and none in the sibling focus
-    // methods either: set_focusable's id gate was removed in #174 (the main
-    // window, id 0, dispatches through the same bridge path) and set_focus's
-    // Option match dispatches id 0 too. The main window's programmatic
-    // show/restore goes through that same path (verified on device).
+    if let Err(e) = self.set_visible_checked(visibility) {
+      log::error!("[tao-ohos] set_visible({visibility}) failed: {e}");
+    }
+  }
+
+  /// Fallible visibility setter (design D1).
+  ///
+  /// - Main UIAbility window (`UIAbility` + `window_id == Some(0)`): hide/show
+  ///   through `AppControlExt::{hide_ability, show_ability}` on the main-thread
+  ///   `Env`. The visibility mirror is idempotent (a call whose target state
+  ///   already matches returns `Ok(())` without dispatching, so the
+  ///   creation-time `set_visible(true)` never calls `show_ability`), and the
+  ///   mirror is only written on success.
+  /// - Independent UIAbility window (`UIAbility` + `window_id > 0`): explicit
+  ///   `Err` (app-control hide/show is not supported for spawned abilities).
+  /// - SubWindow: existing window-plugin minimize/restore/show path with the
+  ///   optimistic mirror and rollback; returns `Ok(())` once dispatched.
+  pub(crate) fn set_visible_checked(&self, visible: bool) -> Result<(), String> {
     let Some(window_id) = self.window_id else {
-      return;
+      return Err("set_visible: no window id".to_owned());
     };
-    // Issue Eulogizethesun/tauri#237 + PR#28 review T28-4 (committer
-    // ruling): hide splits by window kind. On a UIAbility (main) window
-    // OHOS has NO window-level hide API (@ohos.window d.ts carries no
-    // hide(); `minimize()` on a main window is a task-bar minimize with
-    // different semantics, and `hideAbility()` is UIAbility-level and
-    // unavailable on PC/2in1). The former minimize downgrade lied to
-    // callers: `hide()` reported success while the window merely minimized
-    // AND poisoned the minimized mirror. The honest contract stays a log +
-    // no-op here (tao stays void, upstream-aligned); the user-visible Err
-    // is surfaced one layer up at the tauri-runtime-wry dispatcher
-    // (`ohos_unsupported`), which is where tao Results reach callers. Real
-    // hide lands with A1 (hide_ability action).
-    //
-    // On a SUB-window the d.ts dual semantics make `minimize()` THE hide
-    // primitive: it hides the window and `showWindow()` restores it
-    // (minimize @since 11, showWindow @since 9) -- the blanket no-op
-    // regressed every sub-window hide caller (the old behavior is
-    // restored). The dispatch rides the T1 deferred leg: queued while
-    // the creation handshake is pending, and re-resolving the client at
-    // execution time instead of being dropped when the bridge is not yet
-    // up (this also makes the leg observable to the #237 UTs without a
-    // live client -- PR#28 review T28-1).
-    if !visibility {
-      if self.is_ui_ability_window() {
-        log::error!(
-          "[tao-ohos] set_visible(false): hiding a UIAbility-kind window is not supported on OpenHarmony (no window-level hide API; covers the id-0 bootstrap main window and spawned instances) — window {} left untouched",
-          window_id
-        );
-        return;
+    if !self.is_ui_ability_window() {
+      return self.set_visible_sub_window(visible, window_id);
+    }
+    if window_id != 0 {
+      let reason = "hide/show is not supported for non-main UIAbility windows".to_owned();
+      log::error!(
+        "[tao-ohos] set_visible_checked({visible}) failed for window {window_id}: {reason}"
+      );
+      return Err(reason);
+    }
+    // Idempotent mirror check: `WindowStateMirror::new` starts visible=true,
+    // so the creation-time `set_visible(true)` (root init) is a no-op and
+    // never calls `show_ability` (which would startAbility-loop).
+    if self.mirror.visible.load(Ordering::Acquire) == visible {
+      return Ok(());
+    }
+    let Some(env) = super::ohos_main_thread_env() else {
+      let reason = "main-thread Env unavailable".to_owned();
+      log::error!(
+        "[tao-ohos] set_visible_checked({visible}) failed for main window: {reason}"
+      );
+      return Err(reason);
+    };
+    let result = if visible {
+      self.app.show_ability(&env)
+    } else {
+      self.app.hide_ability(&env)
+    };
+    match result {
+      Ok(()) => {
+        self.mirror.visible.store(visible, Ordering::Release);
+        Ok(())
       }
+      Err(e) => {
+        let op = if visible { "show_ability" } else { "hide_ability" };
+        log::error!(
+          "[tao-ohos] set_visible_checked({visible}) failed for main window: {op} failed: {e:?}"
+        );
+        Err(format!("{op} failed: {e:?}"))
+      }
+    }
+  }
+
+  /// SubWindow visibility: OHOS `minimize()` is THE hide primitive (it hides
+  /// the window and `showWindow()` restores it); the main UIAbility window
+  /// never takes this path (issue Eulogizethesun/tauri#237 + PR#28 review
+  /// T28-4). Dispatched through the deferred leg (queued while the creation
+  /// handshake is pending, client re-resolved at execution time).
+  fn set_visible_sub_window(&self, visibility: bool, window_id: i64) -> Result<(), String> {
+    if !visibility {
       // Sub-window hide intent: an OPTIMISTIC partial mirror -- only the
       // visible/minimized pair is written (visible=false, minimized=true) so
       // is_visible()/is_minimized() read the hidden state until the system
@@ -2275,9 +2283,9 @@ impl Window {
             .store(before.minimized, Ordering::Release);
         },
       );
-      return;
+      return Ok(());
     }
-    // Issue Eulogizethesun/tauri#237 (show path): restore is dispatched ONLY
+    // Show path (issue Eulogizethesun/tauri#237): restore is dispatched ONLY
     // when the local mirror says minimized. The former unconditional
     // restore+show double-dispatch un-maximized visible maximized windows
     // (restore on a non-minimized window cancels maximization -- the
@@ -2302,7 +2310,6 @@ impl Window {
       self.mirror.minimized.store(false, Ordering::Release);
     }
     let fallback_mirror = Arc::clone(&self.mirror);
-    // TODO(A1): replace with AppControlExt::show_ability(env) when A1 adds the action
     self.spawn_or_queue_deferred_with_fallback(
       "set_visible",
       move |client| async move {
@@ -2332,33 +2339,23 @@ impl Window {
           .store(before.minimized, Ordering::Release);
       },
     );
+    Ok(())
   }
 
   pub fn set_focus(&self) {
     if let Some(window_id) = self.window_id {
-      if let Some(client) = self.bridge_client("set_focus") {
-        self.spawn_or_queue(async move {
-          if let Err(e) = client.focus_window(window_id).await {
-            log::warn!(
-              "set_focus: focus_window failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
-        });
-      } else {
-        // Bridge client not resolvable yet: queue and re-resolve at replay so
-        // creation-time `focused` is not dropped while the bridge is down.
-        self.spawn_or_queue_deferred("set_focus", move |client| async move {
-          if let Err(e) = client.focus_window(window_id).await {
-            log::warn!(
-              "set_focus: focus_window failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
-        });
-      }
+      // Deferred: the client is resolved at execution time, so a call made
+      // while the bridge client is not yet resolvable is queued and replayed
+      // (same discipline as the other setters, design D5).
+      self.spawn_or_queue_deferred("set_focus", move |client| async move {
+        if let Err(e) = client.focus_window(window_id).await {
+          log::warn!(
+            "set_focus: focus_window failed for window {}: {:?}",
+            window_id,
+            e
+          );
+        }
+      });
       // The main window (window_id = 0) is dispatched too — the ArkTS side
       // routes by kind (issue Eulogizethesun/tauri#105): main window uses
       // window.shiftAppWindowFocus (11+, works for main/sub windows), and the
@@ -2377,23 +2374,9 @@ impl Window {
       // bridge action bypasses WindowManager.setWindowFocusable (dead code),
       // so the facade-level judging observable is the Rust-side warn, not
       // the WindowManager hilog.debug success line.
-      let Some(client) = self.bridge_client("set_focusable") else {
-        // PR review fix T1: the client check ran before the queue check, so a
-        // runtime call in the bridge-unavailable state never entered
-        // PENDING_WINDOW_OPS -- it would have been permanently lost. Defer
-        // with a replay-time resolution.
-        self.spawn_or_queue_deferred("set_focusable", move |client| async move {
-          if let Err(e) = client.set_window_focusable(window_id, focusable).await {
-            log::warn!(
-              "set_focusable: set_window_focusable failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
-        });
-        return;
-      };
-      self.spawn_or_queue(async move {
+      // Deferred (PR review fix T1): a call fired while the bridge client is
+      // unavailable is queued and replayed instead of being dropped.
+      self.spawn_or_queue_deferred("set_focusable", move |client| async move {
         if let Err(e) = client.set_window_focusable(window_id, focusable).await {
           log::warn!(
             "set_focusable: set_window_focusable failed for window {}: {:?}",
@@ -2406,14 +2389,11 @@ impl Window {
   }
 
   /// Destroys the OS-level window: SubWindow sub-windows AND spawned
-  /// UIAbility-kind instances (id > 0) call `destroyWindow` — both flavors
-  /// take the executable path below. Only the id-0 main window is
-  /// system-managed: the bridge's
-  /// `destroy-window` handler rejects window id 0, so for the main window
-  /// this is a rejected fire-and-forget — the failure is WARNED and ACCOUNTED
-  /// (see below), not merely logged — the ability
-  /// is terminated by the system, not by an in-app close. Fire-and-forget
-  /// through the bridge executor, same as the other async window operations.
+  /// UIAbility-kind instances (id > 0) call `destroyWindow` through the
+  /// bridge executor. The id-0 main window is app-controlled instead: close
+  /// routes to `request_close()` → `AppControlExt::terminate(&env, 0)` (design
+  /// D1), never `destroy_window(0)` (the ArkTS `destroy-window` handler rejects
+  /// id 0).
   ///
   /// On a successful resolve the window id is enqueued as a destruction
   /// confirmation and the event loop is woken so the `run_loop` dispatch
@@ -2428,8 +2408,8 @@ impl Window {
   /// in-flight close guard it set before dispatching (otherwise the next
   /// USER-initiated CloseRequested is misread as the destruction loopback).
   /// The bridge-client-unavailable leg accounts the same way, on the
-  /// caller's thread; the no-OHOS-id
-  /// leg is log-only (nothing to key the record on -- see the arm below).
+  /// caller's thread; the no-OHOS-id leg is log-only (nothing to key the
+  /// record on -- see the arm below).
   ///
   /// Residual boundary of that accounting (disclosed, not fixed -- issue
   /// Eulogizethesun/tauri#255 review): the future discarded before it can
@@ -2447,19 +2427,50 @@ impl Window {
   /// future to a terminal arm (or discards it before running)", not
   /// unconditional at call time.
   pub fn close(&self) {
+    if let Err(e) = self.request_close() {
+      log::error!("[tao-ohos] close failed: {e}");
+    }
+  }
+
+  /// Fallible close (design D1).
+  ///
+  /// - Main UIAbility window (`UIAbility` + `window_id == Some(0)`): terminates
+  ///   the Ability through `AppControlExt::terminate(&env, 0)` on the
+  ///   main-thread `Env`. Missing env or a rejected call returns an explicit
+  ///   `Err`; `destroy_window(0)` is never dispatched.
+  /// - SubWindow and spawned UIAbility instances (id > 0): keep the window
+  ///   plugin `destroy_window(window_id)` path (`close_os_window`) and return
+  ///   `Ok(())` once dispatched.
+  pub(crate) fn request_close(&self) -> Result<(), String> {
     let Some(window_id) = self.window_id else {
-      // Failure leg (a) — DEFENSIVE, unreachable today: every `Window::new`
-      // branch assigns an id before the `Window` exists (bootstrap 0 or the
-      // `create_os_window` pre-allocation); a synchronous failure returns
-      // Err and never constructs a `Window`. The
-      // arm stays because `window_id` is an `Option` the runtime can observe
-      // at its initiate site (WindowExtOpenHarmony::window_id()) and close()
-      // must stay total: nothing was dispatched and there is no id to key a
-      // DESTROY_FAILURES record on (0 is the main window's REAL id, so no
-      // sentinel is safe).
+      // Defensive: every `Window::new` branch assigns an id before the
+      // `Window` exists; nothing was dispatched and there is no id to key a
+      // DESTROY_FAILURES record on.
       log::warn!("close: no OHOS id (defensive arm, unreachable today) — nothing dispatched");
-      return;
+      return Err("close: no window id".to_owned());
     };
+    if self.is_ui_ability_window() && window_id == 0 {
+      let Some(env) = super::ohos_main_thread_env() else {
+        let reason = "main-thread Env unavailable".to_owned();
+        log::error!("[tao-ohos] request_close failed for main window: {reason}");
+        return Err(reason);
+      };
+      return match self.app.terminate(&env, 0) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+          let reason = format!("terminate failed: {e:?}");
+          log::error!("[tao-ohos] request_close failed for main window: {reason}");
+          Err(reason)
+        }
+      };
+    }
+    self.close_os_window(window_id);
+    Ok(())
+  }
+
+  /// Window-plugin destroy path for non-main windows (SubWindow and spawned
+  /// UIAbility instances, id > 0).
+  fn close_os_window(&self, window_id: i64) {
     let Some(client) = self.bridge_client("close") else {
       // Failure leg (b): bridge client unavailable. The shared degradation
       // warn (bridge_client_cached_or_refetch) fired debounced; this leg is
@@ -2697,11 +2708,8 @@ impl Window {
     // backfills the system truth when the windowStatusChange event arrives.
     self.mirror.minimized.store(minimized, Ordering::Release);
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_minimized") else {
-        return;
-      };
-      if minimized {
-        self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_minimized", move |client| async move {
+        if minimized {
           if let Err(e) = client.minimize_window(window_id).await {
             log::warn!(
               "[tao-ohos] minimize_window failed for window {}: {:?}",
@@ -2709,18 +2717,14 @@ impl Window {
               e
             );
           }
-        });
-      } else {
-        self.spawn_or_queue(async move {
-          if let Err(e) = client.restore_window(window_id).await {
-            log::warn!(
-              "[tao-ohos] restore_window failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
-        });
-      }
+        } else if let Err(e) = client.restore_window(window_id).await {
+          log::warn!(
+            "[tao-ohos] restore_window failed for window {}: {:?}",
+            window_id,
+            e
+          );
+        }
+      });
     }
   }
 
@@ -2738,36 +2742,11 @@ impl Window {
     // backfills the system truth when the windowStatusChange event arrives.
     self.mirror.maximized.store(maximized, Ordering::Release);
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_maximized") else {
-        // PR review fix T1: defer with a replay-time client resolution (the
-        // creation-time maximized seed was dropped before it could queue).
-        self.spawn_or_queue_deferred("set_maximized", move |client| async move {
-          if maximized {
-            if let Err(e) = client.maximize_window(window_id).await {
-              log::warn!(
-                "[tao-ohos] maximize_window failed for window {}: {:?}",
-                window_id,
-                e
-              );
-            }
-          } else {
-            // recover() switches MAXIMIZE/FULL_SCREEN -> FLOATING (public).
-            // Versions, kept separate: recover is @since 11 (d.ts first
-            // block); the FLOATING-restore semantics is the API 12 doc
-            // revision, not the introduction version.
-            if let Err(e) = client.recover_window(window_id).await {
-              log::warn!(
-                "[tao-ohos] recover_window failed for window {}: {:?}",
-                window_id,
-                e
-              );
-            }
-          }
-        });
-        return;
-      };
-      if maximized {
-        self.spawn_or_queue(async move {
+      // Deferred (PR review fix T1): a call made while the bridge client is
+      // not yet resolvable is queued and replayed (creation-time maximized
+      // seed included).
+      self.spawn_or_queue_deferred("set_maximized", move |client| async move {
+        if maximized {
           if let Err(e) = client.maximize_window(window_id).await {
             log::warn!(
               "[tao-ohos] maximize_window failed for window {}: {:?}",
@@ -2775,10 +2754,11 @@ impl Window {
               e
             );
           }
-        });
-      } else {
-        // recover() switches MAXIMIZE/FULL_SCREEN → FLOATING (API7+, public)
-        self.spawn_or_queue(async move {
+        } else {
+          // recover() switches MAXIMIZE/FULL_SCREEN -> FLOATING (public).
+          // Versions, kept separate: recover is @since 11 (d.ts first
+          // block); the FLOATING-restore semantics is the API 12 doc
+          // revision, not the introduction version.
           if let Err(e) = client.recover_window(window_id).await {
             log::warn!(
               "[tao-ohos] recover_window failed for window {}: {:?}",
@@ -2786,8 +2766,8 @@ impl Window {
               e
             );
           }
-        });
-      }
+        }
+      });
     }
   }
 
@@ -2814,21 +2794,10 @@ impl Window {
     self.mirror.fullscreen.store(on, Ordering::Release);
     self.mirror.maximized.store(on, Ordering::Release);
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_fullscreen") else {
-        // PR review fix T1: defer with a replay-time client resolution (the
-        // creation-time fullscreen seed was dropped before it could queue).
-        self.spawn_or_queue_deferred("set_fullscreen", move |client| async move {
-          if let Err(e) = client.set_fullscreen(window_id, on).await {
-            log::warn!(
-              "[tao-ohos] set_fullscreen failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
-        });
-        return;
-      };
-      self.spawn_or_queue(async move {
+      // Deferred (PR review fix T1): a call made while the bridge client is
+      // not yet resolvable is queued and replayed (creation-time fullscreen
+      // seed included).
+      self.spawn_or_queue_deferred("set_fullscreen", move |client| async move {
         if let Err(e) = client.set_fullscreen(window_id, on).await {
           log::warn!(
             "[tao-ohos] set_fullscreen failed for window {}: {:?}",
@@ -2857,10 +2826,7 @@ impl Window {
   pub fn set_decorations(&self, decorations: bool) {
     self.decorations.store(decorations, Ordering::Release);
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_decorations") else {
-        return;
-      };
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_decorations", move |client| async move {
         if let Err(e) = client.set_window_decorations(window_id, decorations).await {
           log::warn!(
             "[tao-ohos] set_window_decorations failed for window {}: {:?}",
@@ -2884,49 +2850,54 @@ impl Window {
     // ohos.permission.WINDOW_TOPMOST) via the window bridge facade. Only
     // effective in freeform window mode. SubWindow-kind windows have no
     // topmost control: log an error and skip without touching the intent bit
-    // or dispatching (design D4, #25).
-    match ohos_pure::always_on_top_plan(self.window_id, self.is_ui_ability_window()) {
-      ohos_pure::AlwaysOnTopPlan::SkipSubWindow => {
+    // or dispatching (design D4/D5, #25). API < 14 skips with a warn and
+    // leaves the intent bit unchanged. On a deferred dispatch error the
+    // optimistic intent write is rolled back and logged at error level.
+    let plan_kind = if self.is_ui_ability_window() {
+      ohos_pure::PlanWindowKind::UiAbility
+    } else {
+      ohos_pure::PlanWindowKind::SubWindow
+    };
+    match ohos_pure::topmost_plan(
+      plan_kind,
+      u32::try_from(openharmony_ability::sdk_api_version()).unwrap_or(0),
+      self.window_id,
+    ) {
+      ohos_pure::TopmostPlan::SkipSubWindow => {
         log::error!("[tao-ohos] {}", ohos_pure::ALWAYS_ON_TOP_SUBWINDOW_REASON);
         return;
       }
-      ohos_pure::AlwaysOnTopPlan::SkipNoWindowId => {
+      ohos_pure::TopmostPlan::SkipLowApi => {
+        log::warn!("[tao-ohos] {}", ohos_pure::ALWAYS_ON_TOP_LOW_API_REASON);
+        return;
+      }
+      ohos_pure::TopmostPlan::SkipNoWindowId => {
         log::debug!(
           "[tao-ohos] {}",
           ohos_pure::ALWAYS_ON_TOP_NO_WINDOW_ID_REASON
         );
         return;
       }
-      ohos_pure::AlwaysOnTopPlan::Dispatch => {}
+      ohos_pure::TopmostPlan::Dispatch => {}
     }
-    self.always_on_top.store(always_on_top, Ordering::Release);
-    if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_always_on_top") else {
-        // PR review fix T1: the spec scenario -- a window created with
-        // with_always_on_top(true) while the bridge client is not yet ready
-        // MUST queue the seed and replay it after the handshake. The eager
-        // client check dropped it before the queue check; defer instead.
-        self.spawn_or_queue_deferred("set_always_on_top", move |client| async move {
-          if let Err(e) = client.set_window_topmost(window_id, always_on_top).await {
-            log::warn!(
-              "[tao-ohos] set_window_topmost failed for window {}: {:?}",
-              window_id,
-              e
-            );
-          }
-        });
-        return;
-      };
-      self.spawn_or_queue(async move {
-        if let Err(e) = client.set_window_topmost(window_id, always_on_top).await {
-          log::warn!(
-            "[tao-ohos] set_window_topmost failed for window {}: {:?}",
-            window_id,
-            e
-          );
-        }
-      });
-    }
+    let Some(window_id) = self.window_id else {
+      return;
+    };
+    // PR review fix T1: queue the seed/deferred leg so a call made while the
+    // bridge client is not yet ready is replayed after the handshake.
+    let rollback = Arc::clone(&self.always_on_top);
+    let previous = rollback.swap(always_on_top, Ordering::AcqRel);
+    self.spawn_or_queue_deferred("set_always_on_top", move |client| async move {
+      if let Err(e) = client.set_window_topmost(window_id, always_on_top).await {
+        rollback.store(previous, Ordering::Release);
+        log::error!(
+          "[tao-ohos] set_window_topmost failed for window {} (intent rolled back to {}): {:?}",
+          window_id,
+          previous,
+          e
+        );
+      }
+    });
   }
   pub fn set_ime_position(&self, position: Position) {
     // IME position: convert to physical pixels and forward to ArkTS
@@ -2937,12 +2908,9 @@ impl Window {
     // webview scenario, not an architectural limitation.
     let p = position.to_physical::<i32>(self.scale_factor());
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_ime_position") else {
-        return;
-      };
       let x = p.x as i64;
       let y = p.y as i64;
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_ime_position", move |client| async move {
         if let Err(e) = client.set_ime_position(window_id, x, y).await {
           log::warn!(
             "[tao-ohos] set_ime_position failed for window {}: {:?}",
@@ -3054,10 +3022,7 @@ impl Window {
     // WindowManager.setPointerStyle, using the real OHOS window id).
     let style = ohos_pointer_style(icon);
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_cursor_icon") else {
-        return;
-      };
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_cursor_icon", move |client| async move {
         if let Err(e) = client.set_cursor_icon(window_id, style).await {
           log::warn!(
             "[tao-ohos] set_cursor_icon failed for window {}: {:?}",
@@ -3093,11 +3058,11 @@ impl Window {
         error::NotSupportedError::new(),
       ));
     };
-    self.dispatch_setter("set_cursor_grab", move |client| async move {
+    self.spawn_or_queue_deferred("set_cursor_grab", move |client| async move {
       match client.get_real_window_id(window_id).await {
         Ok(real_id) => {
           if let Err(e) = set_cursor_grab(real_id as i32, grab) {
-            log::warn!(
+            log::error!(
               "[tao-ohos] set_cursor_grab({}) failed for window {} (real id {}): {}",
               grab,
               window_id,
@@ -3107,7 +3072,7 @@ impl Window {
           }
         }
         Err(e) => {
-          log::warn!(
+          log::error!(
             "[tao-ohos] set_cursor_grab({}): get_real_window_id failed for window {}: {:?}",
             grab,
             window_id,
@@ -3138,11 +3103,11 @@ impl Window {
       log::warn!("[tao-ohos] set_content_protection: no window id");
       return;
     };
-    self.dispatch_setter("set_content_protection", move |client| async move {
+    self.spawn_or_queue_deferred("set_content_protection", move |client| async move {
       match client.get_real_window_id(window_id).await {
         Ok(real_id) => {
           if let Err(e) = set_window_privacy_mode(real_id as i32, enabled) {
-            log::warn!(
+            log::error!(
               "[tao-ohos] set_content_protection({}) failed for window {} (real id {}): {}",
               enabled,
               window_id,
@@ -3152,7 +3117,7 @@ impl Window {
           }
         }
         Err(e) => {
-          log::warn!(
+          log::error!(
             "[tao-ohos] set_content_protection({}): get_real_window_id failed for window {}: {:?}",
             enabled,
             window_id,
@@ -3168,11 +3133,8 @@ impl Window {
     // notificationManager on the ArkTS side (fire-and-forget; the plugin
     // handles the 1600004 enable-notification retry path).
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("request_user_attention") else {
-        return;
-      };
       let kind = crate::ohos_pure::attention_kind_str(request_type);
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("request_user_attention", move |client| async move {
         if let Err(e) = client.request_user_attention(window_id, Some(kind)).await {
           log::warn!(
             "[tao-ohos] request_user_attention failed for window {}: {:?}",
@@ -3207,11 +3169,12 @@ impl Window {
     // Tauri `ignore=true` (pass events through to windows below) ↔ OHOS `touchable=false`
     // (window does not consume touch/mouse events). The negation lives in this tao layer;
     // the facade client passes `touchable` through verbatim. See design D4 mapping table.
-    self.dispatch_setter("set_ignore_cursor_events", move |client| async move {
+    self.spawn_or_queue_deferred("set_ignore_cursor_events", move |client| async move {
       if let Err(e) = client.set_window_touchable(window_id, !ignore).await {
-        warn!(
+        log::error!(
           "set_ignore_cursor_events: set_window_touchable failed for window {}: {:?}",
-          window_id, e
+          window_id,
+          e
         );
       }
     });
@@ -3233,9 +3196,12 @@ impl Window {
       log::warn!("[tao-ohos] set_cursor_visible: no window id (not supported)");
       return;
     };
-    self.dispatch_setter("set_cursor_visible", move |client| async move {
+    self.spawn_or_queue_deferred("set_cursor_visible", move |client| async move {
       if let Err(e) = client.set_cursor_visible(visible).await {
-        log::warn!("[tao-ohos] set_cursor_visible failed to dispatch: {:?}", e);
+        log::error!(
+          "[tao-ohos] set_cursor_visible failed to dispatch: {:?}",
+          e
+        );
       }
     });
   }
@@ -3254,19 +3220,24 @@ impl Window {
 
   pub fn drag_resize_window(
     &self,
-    _direction: ResizeDirection,
+    direction: ResizeDirection,
   ) -> Result<(), error::ExternalError> {
     // OHOS enableDrag (API20+) allows/disables edge drag-resize, but cannot
     // programmatically trigger a specific direction resize. System handles
     // edge drag natively. This returns Ok (no error).
     // G10: log the success path too so callers can tell "edge-drag enabled"
-    // apart from an actual directional resize — the _direction is ignored and
+    // apart from an actual directional resize — the direction is ignored and
     // no directional resize is started. Mirrors the drag_window debug log above.
-    if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("drag_resize_window") else {
+    // API < 20: no enableDrag; warn and skip (design D5 drag_resize_plan).
+    match ohos_pure::drag_resize_plan(u32::try_from(openharmony_ability::sdk_api_version()).unwrap_or(0)) {
+      ohos_pure::DragResizePlan::SkipLowApi => {
+        log::warn!("[tao-ohos] {}", ohos_pure::DRAG_RESIZE_LOW_API_REASON);
         return Ok(());
-      };
-      self.spawn_or_queue(async move {
+      }
+      ohos_pure::DragResizePlan::Dispatch => {}
+    }
+    if let Some(window_id) = self.window_id {
+      self.spawn_or_queue_deferred("drag_resize_window", move |client| async move {
         if let Err(e) = client.set_window_draggable(window_id, true).await {
           log::warn!(
             "[tao-ohos] set_window_draggable(true) failed for window {}: {:?}",
@@ -3275,7 +3246,8 @@ impl Window {
           );
         } else {
           log::debug!(
-            "[tao-ohos] drag_resize_window: no directional resize API (_direction ignored); enableDrag(true) set for window {}",
+            "[tao-ohos] drag_resize_window: no directional resize API (direction {:?} ignored); enableDrag(true) set for window {}",
+            direction,
             window_id
           );
         }
@@ -3293,10 +3265,7 @@ impl Window {
     }
     let color_u32 = rgba_to_ohos_color(false, color).unwrap_or(0xFFFFFFFF);
     if let Some(window_id) = self.window_id {
-      let Some(client) = self.bridge_client("set_background_color") else {
-        return;
-      };
-      self.spawn_or_queue(async move {
+      self.spawn_or_queue_deferred("set_background_color", move |client| async move {
         if let Err(e) = client
           .set_window_background_color(window_id, color_u32)
           .await
@@ -3994,7 +3963,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(15),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4057,7 +4026,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(15),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4109,7 +4078,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(15),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4156,7 +4125,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(15),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4206,7 +4175,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(15),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4275,7 +4244,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4361,7 +4330,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4436,7 +4405,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4490,7 +4459,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(Some("tao window".to_owned())),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4638,7 +4607,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -4712,7 +4681,7 @@ mod tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
@@ -5120,7 +5089,7 @@ mod p3_device_tests {
       decorations: AtomicBool::new(true),
       title: std::sync::Mutex::new(None),
       transparent: false,
-      always_on_top: AtomicBool::new(false),
+      always_on_top: Arc::new(AtomicBool::new(false)),
       decoration_flags: AtomicU8::new(FLAG_ALL_DECORATIONS),
       min_inner_width: AtomicU32::new(0),
       min_inner_height: AtomicU32::new(0),
